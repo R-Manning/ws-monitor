@@ -1071,12 +1071,32 @@ app.layout = dmc.MantineProvider(
                                     },
                                     children=html.Video(
                                         id="video",
-                                        autoPlay=True,
                                         muted=True,
                                         controls=False,
                                         draggable=False,
                                         style={"position": "absolute", "inset": 0, "width": "100%", "height": "100%", "objectFit": "contain"},
                                     ),
+                                ),
+                                html.Div(
+                                    [
+                                        html.Span("Connecting to camera…", id="camera-status", role="status"),
+                                        html.Button(
+                                            "Play",
+                                            id="camera-play",
+                                            type="button",
+                                            hidden=True,
+                                            style={"padding": "6px 14px", "cursor": "pointer"},
+                                        ),
+                                    ],
+                                    style={
+                                        "display": "flex",
+                                        "alignItems": "center",
+                                        "justifyContent": "center",
+                                        "minHeight": "36px",
+                                        "gap": "8px",
+                                        "color": "white",
+                                        "fontSize": "12px",
+                                    },
                                 ),
                                 html.Div(
                                     [
