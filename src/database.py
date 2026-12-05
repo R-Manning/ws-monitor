@@ -1,6 +1,7 @@
 """SQLite persistence for collector samples."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
+import math
 from pathlib import Path
 import sqlite3
 from typing import Dict, Optional, Union
@@ -69,6 +70,10 @@ def initialize(conn: sqlite3.Connection) -> None:
             stuck INTEGER NOT NULL DEFAULT 0,
             changed_at TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS threshold_cooldown (
+            rule TEXT PRIMARY KEY,
+            sent_at REAL NOT NULL
+        );
         INSERT INTO settings(sampleFreq, dataHist, graphRange, rateDenominator)
         SELECT 5, 7, 12, 60 WHERE NOT EXISTS (SELECT 1 FROM settings);
         INSERT INTO watchDog (emailtimelastsent)
@@ -106,8 +111,14 @@ def insert_sample(conn: sqlite3.Connection, values: Dict[str, Optional[float]], 
     conn.commit()
 
 
-def delete_older_than(conn: sqlite3.Connection, history_days: int) -> int:
-    cursor = conn.execute("DELETE FROM stove_room WHERE datetime < datetime('now', ?)", (f"-{int(history_days)} days",))
+def delete_older_than(
+    conn: sqlite3.Connection, history_days: int, *, now: Optional[datetime] = None
+) -> int:
+    # Historical rows use local wall-clock timestamps. Use a cutoff on the same basis.
+    cutoff = (now or datetime.now()) - timedelta(days=history_days)
+    cursor = conn.execute(
+        "DELETE FROM stove_room WHERE datetime < ?", (cutoff.strftime("%Y-%m-%d %H:%M:%S"),)
+    )
     conn.commit()
     return cursor.rowcount
 
@@ -122,12 +133,21 @@ def settings(conn: sqlite3.Connection, default_interval: float = 5.0, default_hi
         return default_interval, default_history
 
 
-def sync_runtime_settings(conn: sqlite3.Connection) -> tuple[float, int]:
-    """Align the settings table with the declared Config defaults."""
+def sync_runtime_settings(
+    conn: sqlite3.Connection,
+    sample_interval: Optional[float] = None,
+    history_days: Optional[int] = None,
+) -> tuple[float, int]:
+    """Apply explicit overrides; preserve valid settings already in the database."""
+    saved_interval, saved_history = settings(conn)
+    interval = saved_interval if sample_interval is None else sample_interval
+    if not math.isfinite(interval):
+        raise ValueError("Sample interval must be finite")
+    interval = max(2.0, interval)
+    history = saved_history if history_days is None else max(1, int(history_days))
     conn.execute(
-        "UPDATE settings SET sampleFreq=?, dataHist=? WHERE NOT "
-        "(sampleFreq=? AND dataHist=?)",
-        (5, 7, 5, 7),
+        "UPDATE settings SET sampleFreq=?, dataHist=? WHERE sampleFreq IS NOT ? OR dataHist IS NOT ?",
+        (interval, history, interval, history),
     )
     conn.commit()
-    return settings(conn)
+    return interval, history

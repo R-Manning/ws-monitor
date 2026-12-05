@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -17,10 +18,20 @@ class TelegramAlertTests(unittest.TestCase):
         self.chat = "test-chat"
         self.message = "test-alert"
         self.url = f"https://api.telegram.org/bot{self.token}/sendMessage"
-        for key, value in (("BOT_TOKEN", self.token), ("CHAT_ID", self.chat), ("BASE_URL", self.url.rsplit("/", 1)[0])):
-            patcher = patch.object(telegramalert, key, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.dict(os.environ, TELEGRAM_BOT_TOKEN=self.token, TELEGRAM_CHAT_ID=self.chat)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_credentials_can_be_loaded_after_import(self):
+        response = requests.Response()
+        response.status_code = 200
+        with patch.dict(os.environ, TELEGRAM_BOT_TOKEN="", TELEGRAM_CHAT_ID=""), \
+                patch.object(telegramalert.session, "post", return_value=response) as post:
+            self.assertFalse(telegramalert.send_message(self.message))
+            post.assert_not_called()
+            os.environ.update(TELEGRAM_BOT_TOKEN=self.token, TELEGRAM_CHAT_ID=self.chat)
+            self.assertTrue(telegramalert.send_message(self.message))
+            self.assertEqual(post.call_args.args, (self.url,))
 
     def test_http_error_logs_only_status_and_sends_json_body(self):
         response = requests.Response()

@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from collections import deque
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,12 +11,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import watchdog
 from config import Config
-from database import connect, initialize
+from database import connect, initialize, insert_sample
 from metrics import get_metrics
 from rpiacqscript import run
 
 
 class RuntimeBehaviorTests(unittest.TestCase):
+    def test_room_alert_does_not_suppress_stove_alert_and_each_rule_is_throttled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "alerts.db"
+            with connect(path) as conn:
+                initialize(conn)
+                previous_second = datetime.now() - timedelta(seconds=1)
+                insert_sample(conn, {"tempF": 64}, previous_second.isoformat(" ", timespec="seconds"))
+            with patch.object(watchdog, "send_message", return_value=True) as send:
+                watchdog.watchdog(str(path))
+                with connect(path) as conn:
+                    insert_sample(conn, {"tempF": 64, "sttF": 700})
+                watchdog.watchdog(str(path))
+                watchdog.watchdog(str(path))
+            self.assertEqual([call.args[0] for call in send.call_args_list], [
+                "Room Temperature Below Limit: 64", "Stove High Temperature: 700",
+            ])
+
     def test_simulated_collector_can_run_a_finite_sample(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "samples.db"
@@ -25,6 +43,21 @@ class RuntimeBehaviorTests(unittest.TestCase):
             with connect(path) as conn:
                 row = conn.execute("SELECT tempF, humid, flueF, sttF FROM stove_room").fetchone()
             self.assertEqual(row, (68.0, 45.0, 212.0, 176.0))
+
+    def test_collector_honors_configured_retention_before_startup_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "retention.db"
+            now = datetime.now()
+            with connect(path) as conn:
+                initialize(conn)
+                insert_sample(conn, {"sttF": 75}, (now - timedelta(days=30)).isoformat(" ", timespec="seconds"))
+                insert_sample(conn, {"sttF": 76}, (now - timedelta(days=65)).isoformat(" ", timespec="seconds"))
+            config = Config(path, sample_interval=2.5, history_days=60, sensor_mode="simulated")
+            with patch.object(watchdog, "send_message", return_value=False):
+                self.assertEqual(run(config, once=True), 0)
+            with connect(path) as conn:
+                self.assertEqual(conn.execute("SELECT sampleFreq, dataHist FROM settings").fetchone(), (2.5, 60))
+                self.assertEqual(conn.execute("SELECT sttF FROM stove_room ORDER BY datetime").fetchall(), [(75.0,), (176.0,)])
 
     def test_watchdog_does_not_require_telegram_delivery(self):
         with patch.object(watchdog, "send_message", return_value=False) as send:
@@ -139,6 +172,13 @@ class StuckSensorTests(unittest.TestCase):
         send.assert_not_called()
         for sensor in watchdog.STUCK_SENSORS:
             self.assertFalse(watchdog._stuck_in_alert[sensor])
+
+    def test_stuck_detection_spans_the_cutoff_with_sampling_jitter(self):
+        with patch.object(watchdog, "send_message", return_value=True) as send:
+            for i in range(24):
+                self._tick({"sttF": 500, "flueF": 300 + i}, seconds=1.001)
+        send.assert_called_once()
+        self.assertIn("sttF appears stuck", send.call_args.args[0])
 
     def test_stuck_with_peer_movement_alerts_persists_and_recovers(self):
         with patch.object(watchdog, "send_message", return_value=True) as send:

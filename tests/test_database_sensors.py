@@ -1,3 +1,4 @@
+from datetime import datetime
 import sqlite3
 import sys
 import tempfile
@@ -8,8 +9,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from database import connect, initialize, insert_sample, settings, sync_runtime_settings
-from metrics import get_metrics
+from database import connect, delete_older_than, initialize, insert_sample, settings, sync_runtime_settings
+from metrics import get_metric_snapshot, get_metrics
 from rpiacqscript import convert_reading
 from sensors import HardwareReader, SimulatedReader, _plausible, create_reader
 
@@ -44,7 +45,7 @@ class DatabaseTests(unittest.TestCase):
                 insert_sample(conn, {"tempF": 70, "humid": None, "flueF": 200, "sttF": None}, "2026-01-01 00:00:00")
                 insert_sample(conn, {"tempF": 71, "humid": None, "flueF": 210, "sttF": None}, "2026-01-01 00:01:00")
 
-            metrics = get_metrics(path)
+            metrics = get_metrics(path, now=datetime(2026, 1, 1, 0, 1))
             self.assertEqual(metrics[0]["Room (F)"], 71.0)
             self.assertEqual(metrics[0]["Humidity (%)"], None)
             self.assertEqual(metrics[1]["Flue (F)"], 10.0)
@@ -89,7 +90,7 @@ class DatabaseTests(unittest.TestCase):
             with self.assertRaises(sqlite3.ProgrammingError):
                 conn.execute("SELECT 1")
 
-    def test_sync_runtime_settings_aligns_table_to_declared_defaults(self):
+    def test_runtime_settings_preserve_existing_values_and_apply_explicit_overrides(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sync.db"
             with connect(path) as conn:
@@ -97,8 +98,32 @@ class DatabaseTests(unittest.TestCase):
                 conn.execute("UPDATE settings SET sampleFreq=99, dataHist=42")
                 conn.commit()
             with connect(path) as conn:
-                self.assertEqual(sync_runtime_settings(conn), (5.0, 7))
-                self.assertEqual(settings(conn), (5.0, 7))
+                self.assertEqual(sync_runtime_settings(conn), (99.0, 42))
+                self.assertEqual(sync_runtime_settings(conn, sample_interval=2.5), (2.5, 42))
+                self.assertEqual(sync_runtime_settings(conn, history_days=60), (2.5, 60))
+                self.assertEqual(settings(conn), (2.5, 60))
+
+    def test_retention_compares_legacy_timestamps_to_a_local_cutoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with connect(Path(directory) / "retention.db") as conn:
+                initialize(conn)
+                insert_sample(conn, {"sttF": 400}, "2026-01-01 11:59:59")
+                insert_sample(conn, {"sttF": 410}, "2026-01-01 12:00:00")
+                insert_sample(conn, {"sttF": 420}, "2026-01-01 13:00:00")
+                self.assertEqual(delete_older_than(conn, 7, now=datetime(2026, 1, 8, 12)), 1)
+                self.assertEqual(conn.execute("SELECT sttF FROM stove_room ORDER BY datetime").fetchall(),
+                                 [(410.0,), (420.0,)])
+
+    def test_stale_metrics_hide_live_values_but_keep_sample_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stale.db"
+            with connect(path) as conn:
+                initialize(conn)
+                insert_sample(conn, {"sttF": 700}, "2026-01-01 12:00:00")
+            snapshot = get_metric_snapshot(path, now=datetime(2026, 1, 1, 12, 0, 31))
+        self.assertFalse(snapshot.fresh)
+        self.assertEqual(snapshot.last_sample, "2026-01-01 12:00:00")
+        self.assertIsNone(snapshot.rows[0]["STT (F)"])
 
     def test_get_metrics_without_schema_init_requires_existing_schema(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -111,7 +136,7 @@ class DatabaseTests(unittest.TestCase):
             with connect(path) as conn:
                 initialize(conn)
                 insert_sample(conn, {"tempF": 70, "humid": 45, "flueF": 200, "sttF": 80}, "2026-01-01 00:00:00")
-            metrics = get_metrics(path, ensure_schema=False)
+            metrics = get_metrics(path, ensure_schema=False, now=datetime(2026, 1, 1))
         self.assertEqual(metrics[0]["Room (F)"], 70.0)
 
 

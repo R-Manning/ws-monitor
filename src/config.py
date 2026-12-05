@@ -5,6 +5,7 @@ development and diagnostic tooling on any machine.
 """
 
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 from typing import Optional, Union
@@ -18,8 +19,8 @@ except ImportError:  # The collector remains usable with shell environment only.
 @dataclass(frozen=True)
 class Config:
     db_path: Path
-    sample_interval: float = 5.0
-    history_days: int = 7
+    sample_interval: Optional[float] = None
+    history_days: Optional[int] = None
     sensor_mode: str = "auto"
     log_level: str = "INFO"
     retries: int = 2
@@ -34,10 +35,15 @@ def load_config(db_path: Optional[Union[str, Path]] = None, sensor_mode: Optiona
     if load_dotenv is not None:
         load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     path = Path(db_path or os.getenv("WSM_DB_PATH", default_db_path()))
+    interval = os.getenv("WSM_SAMPLE_INTERVAL")
+    history = os.getenv("WSM_HISTORY_DAYS")
+    sample_interval = float(interval) if interval else None
+    if sample_interval is not None and not math.isfinite(sample_interval):
+        raise ValueError("WSM_SAMPLE_INTERVAL must be finite")
     return Config(
         db_path=path,
-        sample_interval=max(0.1, float(os.getenv("WSM_SAMPLE_INTERVAL", "5"))),
-        history_days=max(1, int(os.getenv("WSM_HISTORY_DAYS", "7"))),
+        sample_interval=max(2.0, sample_interval) if sample_interval is not None else None,
+        history_days=max(1, int(history)) if history else None,
         sensor_mode=(sensor_mode or os.getenv("WSM_SENSOR_MODE", "auto")).lower(),
         log_level=os.getenv("WSM_LOG_LEVEL", "INFO").upper(),
         retries=max(0, int(os.getenv("WSM_SENSOR_RETRIES", "2"))),

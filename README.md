@@ -20,8 +20,10 @@ provides real-time visualization and historical analysis.
 - Stores measurements in a lightweight SQLite3 database for persistence.
 
 ### Web App
-- **Table View**: Displays the most recent values and 60-minute deltas.
+- **Table View**: Displays recent readings and rates of change in units per minute.
   - Cells are highlighted based on acceptable value ranges.
+  - The dashboard shows sample age and marks live values unavailable once the
+    last sample is older than 30 seconds or three sample intervals, whichever is longer.
 - **Graph View**: Shows historical trends with selectable timeframes.
 - **Video Stream**: Embeds an RTSP feed of the stove (via WebRTC low-latency H.264 relay, no server-side transcoding).
 
@@ -133,8 +135,12 @@ The dashboard service is hardened against three failure modes:
      peer objects from accumulating (the "no video after a stray offer"
      failure mode).
 
-Alerting runs inside the collector after each committed sample. Missing Telegram
-credentials or delivery failures will not stop collection.
+Use `GET /_readyz` to check collector data freshness independently of dashboard
+liveness. It returns 503 when samples are stale, absent, or unreadable.
+
+Alerting runs inside the collector after each committed sample. Each temperature,
+rate, and humidity rule has its own 150-second cooldown after a successful send.
+Missing Telegram credentials or delivery failures will not stop collection.
 
 ### STT MAX31856 startup repair
 
@@ -165,6 +171,19 @@ The database path is controlled by `WSM_DB_PATH` and parent directories are
 created by the database connection layer. Keep the database outside the code
 checkout on the Pi so upgrades do not overwrite runtime state. SQLite WAL
 sidecars and local databases are ignored by git.
+
+`WSM_SAMPLE_INTERVAL` and `WSM_HISTORY_DAYS` override saved settings only when
+set. With no overrides, an existing database keeps its settings. New databases
+start at 5 seconds and 7 days. Retention uses the same local time as stored
+samples, and the collector enforces a minimum 2-second sample interval.
+
+The dashboard listens on all interfaces by default for home LAN access. Set
+`WSM_DASHBOARD_BIND=127.0.0.1` for local or reverse-proxy use. Set a nonempty
+`WSM_DASHBOARD_PASSWORD` to require a browser login on the dashboard and camera
+routes. The default username is `stove` and can be set with
+`WSM_DASHBOARD_USERNAME`. Use HTTPS if sending these credentials across an
+untrusted network. Dashboard test messages are limited to one attempt every 30
+seconds.
 
 ---
 
