@@ -25,6 +25,7 @@ class TelegramAlertTests(unittest.TestCase):
     def test_credentials_can_be_loaded_after_import(self):
         response = requests.Response()
         response.status_code = 200
+        response._content = b'{"ok":true}'
         with patch.dict(os.environ, TELEGRAM_BOT_TOKEN="", TELEGRAM_CHAT_ID=""), \
                 patch.object(telegramalert.session, "post", return_value=response) as post:
             self.assertFalse(telegramalert.send_message(self.message))
@@ -56,8 +57,18 @@ class TelegramAlertTests(unittest.TestCase):
     def test_success_returns_true(self):
         response = requests.Response()
         response.status_code = 200
+        response._content = b'{"ok":true}'
         with patch.object(telegramalert.session, "post", return_value=response):
             self.assertTrue(telegramalert.send_message(self.message))
+
+    def test_http_success_without_api_acknowledgment_is_not_delivery(self):
+        response = requests.Response()
+        response.status_code = 200
+        for payload in (b'{"ok":false}', b'{"unexpected":true}', b'not JSON'):
+            with self.subTest(payload=payload):
+                response._content = payload
+                with patch.object(telegramalert.session, "post", return_value=response):
+                    self.assertFalse(telegramalert.send_message(self.message))
 
     def test_http_library_debug_logging_is_disabled(self):
         root_logger = logging.getLogger()

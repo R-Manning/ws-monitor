@@ -5,8 +5,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Union
 import sqlite3
+import time
 
-from database import connect, initialize
+from database import connect, initialize, latest_sample_epoch, settings, stale_after
 
 METRIC_COLUMNS = (
     ("flueF", "Flue (F)"),
@@ -40,48 +41,46 @@ def get_metric_snapshot(
         conn.row_factory = sqlite3.Row
         if ensure_schema:
             initialize(conn)
-        settings = conn.execute(
-            "SELECT sampleFreq, rateDenominator FROM settings LIMIT 1"
-        ).fetchone()
-        sample_period = max(0.1, float(settings[0])) if settings and settings[0] else 5.0
-        rate_window = max(1, int(settings[1])) if settings and settings[1] else 60
-        rows_needed = max(2, int(rate_window / sample_period))
-        if settings:
-            rows_needed += 1
-        rows = conn.execute(
-            "SELECT datetime, flueF, sttF, tempF, humid "
-            "FROM stove_room ORDER BY datetime DESC LIMIT ?",
-            (rows_needed,),
-        ).fetchall()
+        conn.execute("BEGIN")
+        sample_period, _ = settings(conn)
+        configured_window = conn.execute("SELECT rateDenominator FROM settings LIMIT 1").fetchone()
+        try:
+            rate_window = max(1, int(configured_window[0])) if configured_window else 60
+        except (TypeError, ValueError, OverflowError):
+            rate_window = 60
+        current_epoch = time.time() if now is None else now.timestamp()
+        latest = latest_sample_epoch(conn, now=current_epoch)
+        age_seconds = current_epoch - latest if latest is not None else None
+        fresh = age_seconds is not None and 0 <= age_seconds <= stale_after(sample_period)
+        rows = []
+        if fresh:
+            rows = conn.execute(
+                "SELECT sampled_at, flueF, sttF, tempF, humid FROM stove_room "
+                "WHERE sampled_at BETWEEN ? AND ? ORDER BY sampled_at DESC, rowid DESC",
+                (latest - rate_window, latest),
+            ).fetchall()
 
-    rows.reverse()
     current: dict[str, Optional[float]] = {label: None for _, label in METRIC_COLUMNS}
     rates: dict[str, Optional[float]] = {label: None for _, label in METRIC_COLUMNS}
-    last_sample = rows[-1]["datetime"] if rows else None
-    age_seconds = None
-    if last_sample is not None:
-        try:
-            age_seconds = ((now or datetime.now()) - datetime.fromisoformat(last_sample)).total_seconds()
-        except (TypeError, ValueError):
-            pass
-    fresh = age_seconds is not None and 0 <= age_seconds <= max(30, 3 * sample_period)
-    if fresh:
+    last_sample = (
+        datetime.fromtimestamp(latest).isoformat(" ", timespec="seconds") if latest is not None else None
+    )
+    if rows:
         for column, label in METRIC_COLUMNS:
-            current[label] = _number(rows[-1][column])
-        if len(rows) > 1:
-            try:
-                elapsed = (
-                    datetime.fromisoformat(rows[-1]["datetime"])
-                    - datetime.fromisoformat(rows[0]["datetime"])
-                ).total_seconds() / 60.0
-            except (TypeError, ValueError):
-                elapsed = 0.0
-            if elapsed > 0:
-                for column, label in METRIC_COLUMNS:
-                    newest = _number(rows[-1][column])
-                    oldest = _number(rows[0][column])
-                    if newest is not None and oldest is not None:
-                        rates[label] = (newest - oldest) / elapsed
+            newest = _number(rows[0][column])
+            current[label] = newest
+            if newest is None:
+                continue
+            previous = latest
+            for row in rows[1:]:
+                older = row["sampled_at"]
+                if older == previous:
+                    continue
+                value = _number(row[column])
+                if value is None or previous - older > 3 * sample_period:
+                    break
+                rates[label] = (newest - value) * 60 / (latest - older)
+                previous = older
 
     values = [
         {"Data-Type": "Current Values", **{k: _rounded(v) for k, v in current.items()}},

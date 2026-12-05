@@ -76,9 +76,66 @@ class WebRTCErrorTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json, {"error": "Invalid WebRTC answer"})
 
+    def test_local_peers_complete_ice_and_dtls_handshake(self):
+        from aiortc import RTCConfiguration, RTCPeerConnection
+
+        async def exchange():
+            config = RTCConfiguration(iceServers=[])
+            sender, receiver = RTCPeerConnection(config), RTCPeerConnection(config)
+            received = asyncio.get_running_loop().create_future()
+            channel = sender.createDataChannel("loopback")
+
+            @receiver.on("datachannel")
+            def register(remote):
+                @remote.on("message")
+                def on_message(message):
+                    if not received.done():
+                        received.set_result(message)
+
+            @channel.on("open")
+            def send():
+                channel.send("connected")
+
+            try:
+                await sender.setLocalDescription(await sender.createOffer())
+                await receiver.setRemoteDescription(sender.localDescription)
+                await receiver.setLocalDescription(await receiver.createAnswer())
+                await sender.setRemoteDescription(receiver.localDescription)
+                self.assertEqual(await asyncio.wait_for(received, timeout=5), "connected")
+            finally:
+                await asyncio.gather(sender.close(), receiver.close())
+
+        with patch("aioice.ice.get_host_addresses", return_value=["127.0.0.1"]):
+            asyncio.run(exchange())
+
+    def test_releasing_camera_ends_a_relay_waiting_for_packets(self):
+        from aiortc.mediastreams import MediaStreamError
+
+        async def check():
+            receiving = asyncio.Event()
+
+            async def blocked_recv():
+                receiving.set()
+                await asyncio.Event().wait()
+
+            video = self.dashboard.RelayVideoTrack(SimpleNamespace(recv=blocked_recv))
+            with patch.multiple(
+                self.dashboard, _webrtc_video=video, _webrtc_player=None, _webrtc_relay=self.dashboard.MediaRelay()
+            ):
+                proxy = self.dashboard._webrtc_relay.subscribe(video)
+                packet = asyncio.create_task(proxy.recv())
+                await asyncio.wait_for(receiving.wait(), timeout=2)
+                relay_task = self.dashboard._release_player()
+                await asyncio.wait_for(relay_task, timeout=2)
+                with self.assertRaises(MediaStreamError):
+                    await asyncio.wait_for(packet, timeout=2)
+
+        asyncio.run(check())
+
     def test_failed_peer_does_not_schedule_shutdown_with_another_viewer(self):
         class Peer:
-            def __init__(self):
+            def __init__(self, configuration):
+                assert configuration.iceServers == []
                 self.connectionState = "new"
 
             def on(self, _name):
@@ -87,8 +144,8 @@ class WebRTCErrorTests(unittest.TestCase):
                     return callback
                 return register
 
-            def addTrack(self, _track):
-                pass
+            def addTransceiver(self, _track, *, direction):
+                return SimpleNamespace(setCodecPreferences=lambda _codecs: None)
 
             async def createOffer(self):
                 return SimpleNamespace(sdp="test", type="offer")
@@ -112,6 +169,7 @@ class WebRTCErrorTests(unittest.TestCase):
                 RTCPeerConnection=Peer,
                 _webrtc_loop=loop,
                 _webrtc_player=SimpleNamespace(video=object()),
+                _webrtc_video=None,
                 _webrtc_relay=SimpleNamespace(subscribe=lambda video: video),
                 _active_peer_connections=set(),
                 _pending_peer_connections={},
