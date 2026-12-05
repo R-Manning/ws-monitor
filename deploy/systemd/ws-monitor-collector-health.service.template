@@ -1,0 +1,14 @@
+[Unit]
+Description=Check Wood Stove Monitor collector data and notify on outages
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pi
+WorkingDirectory=/opt/ws-monitor
+EnvironmentFile=-/etc/ws-monitor/ws-monitor.env
+StateDirectory=ws-monitor-collector-health
+StateDirectoryMode=0700
+ExecStart=/opt/ws-monitor/.venv/bin/python /opt/ws-monitor/src/collector_health.py
+TimeoutStartSec=45

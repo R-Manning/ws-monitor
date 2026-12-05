@@ -2,6 +2,7 @@ import base64
 import importlib.util
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -54,3 +55,17 @@ def test_optional_login_covers_dashboard_and_signaling(dashboard):
         assert client.get("/", headers={"Authorization": header}).status_code == 200
         assert client.get("/_healthz").status_code == 200
         assert client.get("/_healthz", environ_overrides={"REMOTE_ADDR": "192.0.2.1"}).status_code == 401
+
+
+def test_graph_orders_the_repeated_hour_by_absolute_time(dashboard):
+    with connect(dashboard.DB_PATH) as conn:
+        insert_sample(conn, {"sttF": 500}, "2026-11-01T01:59:55-04:00")
+        insert_sample(conn, {"sttF": 550}, "2026-11-01T01:00:05-05:00")
+    now = datetime(2026, 11, 1, 6, 0, 10, tzinfo=timezone.utc).timestamp()
+    with patch.object(dashboard.time, "time", return_value=now):
+        chart = dashboard._build_figure(15, compact=True)
+    assert list(chart.data[1].x) == [
+        datetime(2026, 11, 1, 5, 59, 55, tzinfo=timezone.utc),
+        datetime(2026, 11, 1, 6, 0, 5, tzinfo=timezone.utc),
+    ]
+    assert list(chart.data[1].y) == [500, 550]

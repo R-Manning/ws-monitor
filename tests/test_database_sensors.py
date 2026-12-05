@@ -1,7 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+import os
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -42,14 +46,80 @@ class DatabaseTests(unittest.TestCase):
             path = Path(directory) / "samples.db"
             with connect(path) as conn:
                 initialize(conn)
-                insert_sample(conn, {"tempF": 70, "humid": None, "flueF": 200, "sttF": None}, "2026-01-01 00:00:00")
-                insert_sample(conn, {"tempF": 71, "humid": None, "flueF": 210, "sttF": None}, "2026-01-01 00:01:00")
+                for tick in range(13):
+                    timestamp = datetime.fromtimestamp(tick * 5, timezone.utc).isoformat()
+                    insert_sample(conn, {"tempF": 70 + tick / 12, "flueF": 200 + tick * 10 / 12}, timestamp)
 
-            metrics = get_metrics(path, now=datetime(2026, 1, 1, 0, 1))
+            metrics = get_metrics(path, now=datetime.fromtimestamp(60, timezone.utc))
             self.assertEqual(metrics[0]["Room (F)"], 71.0)
             self.assertEqual(metrics[0]["Humidity (%)"], None)
             self.assertEqual(metrics[1]["Flue (F)"], 10.0)
             self.assertEqual(metrics[1]["Humidity (%)"], None)
+
+    def test_rates_stop_at_time_gaps_missing_readings_and_window_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rates.db"
+            with connect(path) as conn:
+                initialize(conn)
+                conn.execute("UPDATE settings SET rateDenominator=10")
+                for seconds, flue, stove, room in (
+                    (100, 100, 200, 50), (130, 420, 500, 60), (136, 430, None, 61), (140, 450, 550, 65),
+                ):
+                    timestamp = datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+                    insert_sample(conn, {"flueF": flue, "sttF": stove, "tempF": room}, timestamp)
+
+            current, rate = get_metrics(path, now=datetime.fromtimestamp(140, timezone.utc))
+            self.assertEqual(current["STT (F)"], 550)
+            self.assertEqual(rate["Flue (F)"], 180)
+            self.assertIsNone(rate["STT (F)"])
+            with connect(path) as conn:
+                conn.execute("UPDATE settings SET rateDenominator=60")
+            _, rate = get_metrics(path, now=datetime.fromtimestamp(140, timezone.utc))
+            self.assertEqual(rate["Flue (F)"], 180)
+            with connect(path) as conn:
+                insert_sample(conn, {"flueF": 480}, "1970-01-01T00:02:45Z")
+            _, rate = get_metrics(path, now=datetime.fromtimestamp(165, timezone.utc))
+            self.assertIsNone(rate["Flue (F)"])
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "local timezone switching requires tzset")
+    def test_legacy_primary_key_accepts_both_fall_back_hours(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.db"
+            try:
+                with patch.dict(os.environ, TZ="America/New_York"):
+                    time.tzset()
+                    with connect(path) as conn:
+                        conn.executescript("""
+                            CREATE TABLE stove_room (
+                                datetime TEXT PRIMARY KEY, tempF REAL, humid REAL, flueF REAL, sttF REAL
+                            );
+                            INSERT INTO stove_room VALUES ('2026-11-01 01:59:55', NULL, NULL, 420, NULL);
+                        """)
+                        initialize(conn)
+                        insert_sample(conn, {"flueF": 430}, "2026-11-01T01:00:05-05:00")
+                        insert_sample(conn, {"flueF": 425}, "2026-11-01T01:00:05-04:00")
+                        self.assertEqual(conn.execute("SELECT COUNT(*) FROM stove_room").fetchone(), (3,))
+                    snapshot = get_metric_snapshot(path, now=datetime.fromisoformat("2026-11-01T01:00:06-05:00"))
+                    self.assertEqual(snapshot.age_seconds, 1)
+                    self.assertEqual(snapshot.last_sample, "2026-11-01 01:00:05")
+                    self.assertEqual(snapshot.rows[0]["Flue (F)"], 430)
+                    self.assertEqual(snapshot.rows[1]["Flue (F)"], 60)
+            finally:
+                time.tzset()
+
+    def test_concurrent_startup_initializes_fresh_database_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "samples.db"
+            starting = threading.Barrier(3)
+
+            def start():
+                starting.wait()
+                with connect(path) as conn:
+                    initialize(conn)
+                    return conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0]
+
+            with ThreadPoolExecutor(3) as worker:
+                self.assertEqual([job.result(timeout=15) for job in [worker.submit(start) for _ in range(3)]], [1, 1, 1])
 
     def test_initialize_migrates_legacy_table_without_ok_columns(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -103,7 +173,7 @@ class DatabaseTests(unittest.TestCase):
                 self.assertEqual(sync_runtime_settings(conn, history_days=60), (2.5, 60))
                 self.assertEqual(settings(conn), (2.5, 60))
 
-    def test_retention_compares_legacy_timestamps_to_a_local_cutoff(self):
+    def test_retention_preserves_boundary_sample(self):
         with tempfile.TemporaryDirectory() as directory:
             with connect(Path(directory) / "retention.db") as conn:
                 initialize(conn)
@@ -113,6 +183,17 @@ class DatabaseTests(unittest.TestCase):
                 self.assertEqual(delete_older_than(conn, 7, now=datetime(2026, 1, 8, 12)), 1)
                 self.assertEqual(conn.execute("SELECT sttF FROM stove_room ORDER BY datetime").fetchall(),
                                  [(410.0,), (420.0,)])
+
+    def test_fresh_samples_remain_visible_after_clock_is_set_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "samples.db"
+            with connect(path) as conn:
+                initialize(conn)
+                insert_sample(conn, {"sttF": 700}, "2026-01-01T13:00:00Z")
+                insert_sample(conn, {"sttF": 400}, "2026-01-01T12:00:00Z")
+            snapshot = get_metric_snapshot(path, now=datetime.fromisoformat("2026-01-01T12:00:02+00:00"))
+            self.assertTrue(snapshot.fresh)
+            self.assertEqual(snapshot.rows[0]["STT (F)"], 400)
 
     def test_stale_metrics_hide_live_values_but_keep_sample_timestamp(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -196,6 +277,10 @@ class SensorTests(unittest.TestCase):
             convert_reading({"tempC": None, "humid": 50, "flueC": 100, "sttC": None}),
             {"tempF": None, "humid": 50.0, "flueF": 212.0, "sttF": None},
         )
+
+    def test_conversion_rejects_nonfinite_humidity(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            self.assertIsNone(convert_reading({"humid": value})["humid"])
 
     def test_hardware_reader_repairs_only_stt_thresholds_and_clears_faults(self):
         modules, max31856 = self._hardware_modules()

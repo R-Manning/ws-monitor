@@ -24,8 +24,12 @@ provides real-time visualization and historical analysis.
   - Cells are highlighted based on acceptable value ranges.
   - The dashboard shows sample age and marks live values unavailable once the
     last sample is older than 30 seconds or three sample intervals, whichever is longer.
-- **Graph View**: Shows historical trends with selectable timeframes.
-- **Video Stream**: Embeds an RTSP feed of the stove (via WebRTC low-latency H.264 relay, no server-side transcoding).
+  - Rates use valid samples in the configured rate window. A gap longer than
+    three sample intervals or a missing channel reading breaks the rate history.
+- **Graph View**: Shows historical trends with selectable timeframes. The time
+  axis uses UTC and hover labels show the monitor's local time and time zone.
+- **Video Stream**: Relays the camera's H.264 feed over WebRTC on the local
+  network without server-side transcoding or a public STUN server.
 
 ### Alerts
 - Utilize a telegram bot to send notifications to a phone based on acceptable
@@ -42,7 +46,8 @@ python3 -m venv .venv
 python3 -m pip install -r requirements/dev.txt
 ```
 
-Python 3.10 or newer is required for `requirements/dashboard.txt` (aiortc).
+Python 3.11 or newer is required for `requirements/dashboard.txt` (aiortc).
+The collector can still run on Python 3.10.
 On macOS, use `brew install python@3.12` (or `uv venv --python 3.12` if
 using `uv`) before creating the virtual environment.
 
@@ -76,6 +81,11 @@ or Raspberry Pi packages.
 
 For a Pi deployment, create `/opt/ws-monitor`, a virtual environment there,
 and install `requirements/pi.txt` and `requirements/dashboard.txt` as needed.
+If your dashboard virtual environment uses Python 3.10, create a new virtual
+environment using Python 3.11 or newer, install the dashboard requirements,
+and point the dashboard unit's `ExecStart` at the new interpreter. You can
+keep the existing collector environment or install both sets of requirements
+into the new environment.
 Copy `.env_template` to `/etc/ws-monitor/ws-monitor.env`, set the Telegram and
 camera values, and use a persistent runtime database path such as:
 
@@ -138,9 +148,40 @@ The dashboard service is hardened against three failure modes:
 Use `GET /_readyz` to check collector data freshness independently of dashboard
 liveness. It returns 503 when samples are stale, absent, or unreadable.
 
-Alerting runs inside the collector after each committed sample. Each temperature,
+The collector evaluates alerts after each committed sample. Each temperature,
 rate, and humidity rule has its own 150-second cooldown after a successful send.
-Missing Telegram credentials or delivery failures will not stop collection.
+Telegram requests run in a separate thread so a slow request cannot delay sampling.
+
+### Collector outage notifications
+
+The optional collector health timer checks the sample database every 15 seconds.
+It sends one Telegram outage alert when the last sample is older than 30 seconds
+or three configured sampling intervals, whichever is longer. If the database
+is empty or unavailable, the check allows the same grace period from its first
+observation. It retries failed notifications at the next check and sends a
+recovery message once fresh samples return after a reported outage. The check
+runs without the dashboard. It needs the Pi and its Telegram connection to be
+up to deliver alerts.
+
+Install the timer and its service with the same checkout path, user, and
+environment file as the collector. Start the timer after upgrading both services.
+
+```sh
+sudo install -m 0644 deploy/systemd/ws-monitor-collector-health.service.template /etc/systemd/system/ws-monitor-collector-health.service
+sudo install -m 0644 deploy/systemd/ws-monitor-collector-health.timer.template /etc/systemd/system/ws-monitor-collector-health.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now ws-monitor-collector-health.timer
+```
+
+### Database upgrade
+
+Restart the collector and dashboard together after upgrading. On startup,
+the database migration retains the original rows and adds an indexed Unix
+timestamp (`sampled_at`). Existing wall-clock timestamps are interpreted in
+the Pi's local time zone. Older readings recorded during the repeated hour at
+the end of daylight saving time may be an hour off because the original rows
+have no UTC offset. New rows record an explicit UTC timestamp. Retention uses
+elapsed 24-hour days.
 
 ### STT MAX31856 startup repair
 

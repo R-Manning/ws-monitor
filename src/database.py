@@ -1,9 +1,10 @@
 """SQLite persistence for collector samples."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 import math
 from pathlib import Path
 import sqlite3
+import time
 from typing import Dict, Optional, Union
 
 
@@ -29,83 +30,134 @@ def connect(path: Union[str, Path]) -> sqlite3.Connection:
     return conn
 
 
-def _ensure_ok_columns(conn: sqlite3.Connection) -> None:
-    """Add missing *_ok flag columns to an existing stove_room and backfill them."""
-    row = conn.execute("PRAGMA table_info(stove_room)").fetchall()
-    existing = {entry[1] for entry in row}
-    added = [f"{column}_ok" for column in SAMPLE_COLUMNS if f"{column}_ok" not in existing]
-    for name in added:
-        conn.execute(f"ALTER TABLE stove_room ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
-    if added:
-        for column in SAMPLE_COLUMNS:
-            conn.execute(
-                f"UPDATE stove_room SET {column}_ok = 1 "
-                f"WHERE {column} IS NOT NULL AND {column}_ok = 0"
-            )
-        conn.commit()
+def _sample_epoch(timestamp: str) -> float:
+    if timestamp.endswith("Z"):
+        timestamp = timestamp[:-1] + "+00:00"
+    return datetime.fromisoformat(timestamp).timestamp()
+
+
+def _legacy_epoch(timestamp: Optional[str]) -> Optional[float]:
+    try:
+        return _sample_epoch(timestamp) if timestamp else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        # Preserve unreadable historical rows for inspection.
+        return None
+
+
+def _migrate_samples(conn: sqlite3.Connection) -> None:
+    existing = {entry[1] for entry in conn.execute("PRAGMA table_info(stove_room)")}
+    for column in SAMPLE_COLUMNS:
+        flag = f"{column}_ok"
+        if flag not in existing:
+            conn.execute(f"ALTER TABLE stove_room ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
+            conn.execute(f"UPDATE stove_room SET {flag} = 1 WHERE {column} IS NOT NULL")
+    if "sampled_at" not in existing:
+        conn.execute("ALTER TABLE stove_room ADD COLUMN sampled_at REAL")
+        conn.create_function("legacy_sample_epoch", 1, _legacy_epoch)
+        try:
+            conn.execute("UPDATE stove_room SET sampled_at = legacy_sample_epoch(datetime)")
+        finally:
+            conn.create_function("legacy_sample_epoch", 1, None)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stove_room_sampled_at ON stove_room(sampled_at)")
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    # Changing journal mode can return BUSY before SQLite's busy timeout.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 def initialize(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS stove_room (
-            id INTEGER PRIMARY KEY,
-            datetime TEXT NOT NULL,
-            tempF REAL, humid REAL, flueF REAL, sttF REAL,
-            tempF_ok INTEGER NOT NULL DEFAULT 0,
-            humid_ok INTEGER NOT NULL DEFAULT 0,
-            flueF_ok INTEGER NOT NULL DEFAULT 0,
-            sttF_ok INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS idx_stove_room_datetime ON stove_room(datetime);
-        CREATE TABLE IF NOT EXISTS settings (
-            sampleFreq INTEGER NOT NULL, dataHist INTEGER NOT NULL,
-            graphRange INTEGER NOT NULL, rateDenominator INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS watchDog (
-            id INTEGER PRIMARY KEY CHECK (id = 1), emailtimelastsent TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS sensor_status (
-            sensor TEXT PRIMARY KEY,
-            stuck INTEGER NOT NULL DEFAULT 0,
-            changed_at TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS threshold_cooldown (
-            rule TEXT PRIMARY KEY,
-            sent_at REAL NOT NULL
-        );
-        INSERT INTO settings(sampleFreq, dataHist, graphRange, rateDenominator)
-        SELECT 5, 7, 12, 60 WHERE NOT EXISTS (SELECT 1 FROM settings);
-        INSERT INTO watchDog (emailtimelastsent)
-        SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM watchDog);
-    """)
-    conn.commit()
-    _ensure_ok_columns(conn)
+    _enable_wal(conn)
+    try:
+        # Serialize startup across the collector and dashboard, including schema inspection.
+        conn.executescript("""
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS stove_room (
+                id INTEGER PRIMARY KEY,
+                datetime TEXT NOT NULL,
+                sampled_at REAL NOT NULL,
+                tempF REAL, humid REAL, flueF REAL, sttF REAL,
+                tempF_ok INTEGER NOT NULL DEFAULT 0,
+                humid_ok INTEGER NOT NULL DEFAULT 0,
+                flueF_ok INTEGER NOT NULL DEFAULT 0,
+                sttF_ok INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_stove_room_datetime ON stove_room(datetime);
+            CREATE TABLE IF NOT EXISTS settings (
+                sampleFreq INTEGER NOT NULL, dataHist INTEGER NOT NULL,
+                graphRange INTEGER NOT NULL, rateDenominator INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS watchDog (
+                id INTEGER PRIMARY KEY CHECK (id = 1), emailtimelastsent TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS sensor_status (
+                sensor TEXT PRIMARY KEY,
+                stuck INTEGER NOT NULL DEFAULT 0,
+                changed_at TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS threshold_cooldown (
+                rule TEXT PRIMARY KEY,
+                sent_at REAL NOT NULL
+            );
+            INSERT INTO settings(sampleFreq, dataHist, graphRange, rateDenominator)
+            SELECT 5, 7, 12, 60 WHERE NOT EXISTS (SELECT 1 FROM settings);
+            INSERT INTO watchDog (emailtimelastsent)
+            SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM watchDog);
+        """)
+        _migrate_samples(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def latest_sample_epoch(conn: sqlite3.Connection, *, now: Optional[float] = None) -> Optional[float]:
+    if now is None:
+        return conn.execute("SELECT MAX(sampled_at) FROM stove_room").fetchone()[0]
+    # A backwards clock correction can leave an older sample dated in the future.
+    return conn.execute(
+        "SELECT COALESCE((SELECT MAX(sampled_at) FROM stove_room WHERE sampled_at <= ?), "
+        "(SELECT MIN(sampled_at) FROM stove_room))",
+        (now,),
+    ).fetchone()[0]
+
+
+def stale_after(sample_period: float) -> float:
+    return max(30.0, 3 * sample_period)
 
 
 def diagnose(conn: sqlite3.Connection) -> dict[str, object]:
     """Return non-secret health information for an operator diagnostic."""
-    row = conn.execute(
-        "SELECT COUNT(*), MAX(datetime) FROM stove_room"
-    ).fetchone()
+    count = conn.execute("SELECT COUNT(*) FROM stove_room").fetchone()[0]
+    latest = latest_sample_epoch(conn)
     journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
     integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
     return {
-        "rows": row[0],
-        "latest": row[1],
+        "rows": count,
+        "latest": datetime.fromtimestamp(latest).isoformat(" ") if latest is not None else None,
         "journal_mode": journal,
         "integrity": integrity,
     }
 
 
 def insert_sample(conn: sqlite3.Connection, values: Dict[str, Optional[float]], timestamp: Optional[str] = None) -> None:
-    timestamp = timestamp or datetime.now().replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    sampled_at = time.time() if timestamp is None else _sample_epoch(timestamp)
+    # An explicit UTC timestamp also works with legacy datetime primary keys.
+    timestamp = datetime.fromtimestamp(sampled_at, timezone.utc).isoformat(" ", timespec="microseconds")
     valid = {column: values.get(column) is not None for column in SAMPLE_COLUMNS}
     conn.execute(
         "INSERT INTO stove_room "
-        "(datetime,tempF,humid,flueF,sttF,tempF_ok,humid_ok,flueF_ok,sttF_ok) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
-        (timestamp, *(values.get(column) for column in SAMPLE_COLUMNS),
+        "(datetime,sampled_at,tempF,humid,flueF,sttF,tempF_ok,humid_ok,flueF_ok,sttF_ok) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (timestamp, sampled_at, *(values.get(column) for column in SAMPLE_COLUMNS),
          *(int(valid[column]) for column in SAMPLE_COLUMNS)),
     )
     conn.commit()
@@ -114,11 +166,8 @@ def insert_sample(conn: sqlite3.Connection, values: Dict[str, Optional[float]], 
 def delete_older_than(
     conn: sqlite3.Connection, history_days: int, *, now: Optional[datetime] = None
 ) -> int:
-    # Historical rows use local wall-clock timestamps. Use a cutoff on the same basis.
-    cutoff = (now or datetime.now()) - timedelta(days=history_days)
-    cursor = conn.execute(
-        "DELETE FROM stove_room WHERE datetime < ?", (cutoff.strftime("%Y-%m-%d %H:%M:%S"),)
-    )
+    cutoff = (time.time() if now is None else now.timestamp()) - history_days * 86400
+    cursor = conn.execute("DELETE FROM stove_room WHERE sampled_at < ?", (cutoff,))
     conn.commit()
     return cursor.rowcount
 
@@ -128,9 +177,16 @@ def settings(conn: sqlite3.Connection, default_interval: float = 5.0, default_hi
     if not row:
         return default_interval, default_history
     try:
-        return max(0.1, float(row[0])), max(1, int(row[1] or default_history))
+        interval = float(row[0])
+        if not math.isfinite(interval) or interval <= 0:
+            interval = default_interval
     except (TypeError, ValueError):
-        return default_interval, default_history
+        interval = default_interval
+    try:
+        history = max(1, int(row[1] or default_history))
+    except (TypeError, ValueError, OverflowError):
+        history = default_history
+    return interval, history
 
 
 def sync_runtime_settings(

@@ -5,11 +5,11 @@ import time
 import threading
 import sqlite3
 import math
-import re
 import json
 import asyncio
 import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from typing import Tuple, List, Dict, Any, Optional
 
 from dotenv import load_dotenv
@@ -32,8 +32,9 @@ from metrics import MetricSnapshot, get_metric_snapshot
 from telegramalert import send_message
 from threading import Lock
 
-from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCRtpSender, RTCSessionDescription
 from aiortc.contrib.media import MediaPlayer, MediaRelay
+from aiortc.mediastreams import MediaStreamError
 
 # Track viewers and manage the WebRTC session lazily
 _idle_stop_timer = None
@@ -73,6 +74,7 @@ RECONNECT_DELAY_S = float(os.getenv("RECONNECT_DELAY_S", "3"))
 # =========================
 _webrtc_player = None       # aiortc MediaPlayer — single RTSP connection
 _webrtc_relay = None        # aiortc MediaRelay — fan-out to multiple viewers
+_webrtc_video = None        # cancellable source shared by the relay and health probe
 _webrtc_lock = Lock()
 _webrtc_loop = None         # asyncio event loop for aiortc
 _webrtc_thread = None       # daemon thread running the event loop
@@ -141,27 +143,23 @@ def get_downsampled(timeframe_minutes: int) -> List[Dict[str, Any]]:
     bucket_s = max(sample_period_s, math.ceil(window_s / MAX_POINTS))
 
     sql = f"""
-    WITH windowed AS (
-        SELECT datetime, flueF, sttF, tempF, humid
-        FROM "{DATA_TABLE}"
-        WHERE datetime >= datetime('now','localtime', ?)
-    ),
-    bucketed AS (
+    WITH bucketed AS (
         SELECT
-            (CAST(strftime('%s', datetime) AS INTEGER) / ?) * ? AS bucket_epoch,
-            datetime, flueF, sttF, tempF, humid
-        FROM windowed
+            (CAST(sampled_at AS INTEGER) / ?) * ? AS bucket_epoch,
+            sampled_at, flueF, sttF, tempF, humid
+        FROM "{DATA_TABLE}"
+        WHERE sampled_at BETWEEN ? AND ?
     )
     SELECT
-        bucket_epoch AS t_epoch,
-        MIN(datetime) AS datetime,
+        MIN(sampled_at) AS t_epoch,
         AVG(flueF) AS flueF, AVG(sttF) AS sttF,
         AVG(tempF) AS tempF, AVG(humid) AS humid
     FROM bucketed
     GROUP BY bucket_epoch
     ORDER BY bucket_epoch ASC;
     """
-    return _sql_rows(sql, (f"-{int(timeframe_minutes)} minutes", bucket_s, bucket_s))
+    now = time.time()
+    return _sql_rows(sql, (bucket_s, bucket_s, now - window_s, now))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -221,13 +219,18 @@ def _build_figure(timeframe_minutes: int, compact: bool) -> go.Figure:
                           margin=dict(l=8, r=8, t=8, b=8))
         return fig
 
-    datetimes = [r["datetime"] for r in rows]
+    datetimes = [datetime.fromtimestamp(row["t_epoch"], timezone.utc) for row in rows]
+    local_times = [
+        timestamp.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") for timestamp in datetimes
+    ]
     fig = go.Figure()
 
     # Main lines only (4 traces instead of 12 — no min/max bands)
     for var in _SERIES:
         fig.add_trace(go.Scatter(
             x=datetimes, y=[r[var] for r in rows],
+            customdata=local_times,
+            hovertemplate="%{y} (%{customdata})",
             mode="lines",
             name=_DISPLAY_NAMES.get(var, var),
             line=dict(color=_COLOR_MAP[var], width=2),
@@ -248,12 +251,12 @@ def _build_figure(timeframe_minutes: int, compact: bool) -> go.Figure:
 
     if compact:
         fig.update_xaxes(title=None, tickfont=dict(size=10), nticks=4,
-                         tickformat="%H:%M", automargin=True)
+                         tickformat="%H:%M UTC", automargin=True)
         fig.update_yaxes(title=None, tickfont=dict(size=10), automargin=True)
     else:
         fig.update_layout(
             title={"text": "Stove Room", "x": 0.5},
-            xaxis_title="Date-Time",
+            xaxis_title="Date and time (UTC)",
             yaxis_title="Temperature (F) / Humidity (%)",
             legend_title_text=""
         )
@@ -307,8 +310,37 @@ def sample_status_message(snapshot: MetricSnapshot) -> str:
 # WebRTC camera pipeline
 # ──────────────────────────────────────────────────────────────────────────────
 
+class RelayVideoTrack(MediaStreamTrack):
+    """Wake a relay waiting for camera packets when its source is stopped."""
+
+    kind = "video"
+
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.receiving_task = None
+
+    async def recv(self):
+        if self.readyState != "live":
+            raise MediaStreamError
+        self.receiving_task = asyncio.current_task()
+        try:
+            return await self.source.recv()
+        except asyncio.CancelledError:
+            if self.readyState == "ended":
+                raise MediaStreamError from None
+            raise
+        finally:
+            self.receiving_task = None
+
+    def stop(self):
+        super().stop()
+        if self.receiving_task is not None:
+            self.receiving_task.cancel()
+
+
 def _stop_player_tracks(player):
-    """Starve the publisher task so loop.stop() and restarts return promptly."""
+    """Stop the underlying camera tracks and release the RTSP connection."""
     track = getattr(player, "video", None)
     if track is not None:
         try:
@@ -337,19 +369,27 @@ def _ensure_webrtc_running():
 
 
 def _init_player_if_missing():
-    global _webrtc_player, _webrtc_relay
+    global _webrtc_player, _webrtc_relay, _webrtc_video
     if _webrtc_player is None:
         _webrtc_player = MediaPlayer(RTSP_URL, decode=False, timeout=(5, 5))
     if _webrtc_relay is None:
         _webrtc_relay = MediaRelay()
+    if _webrtc_video is None and _webrtc_player.video is not None:
+        _webrtc_video = RelayVideoTrack(_webrtc_player.video)
 
 
 def _release_player():
-    global _webrtc_player, _webrtc_relay
+    global _webrtc_player, _webrtc_relay, _webrtc_video
 
+    receiving_task = None
+    if _webrtc_video is not None:
+        receiving_task = _webrtc_video.receiving_task
+        _webrtc_video.stop()
     _stop_player_tracks(_webrtc_player)
     _webrtc_player = None
     _webrtc_relay = None
+    _webrtc_video = None
+    return receiving_task
 
 
 def _cancel_pending_stop():
@@ -400,7 +440,9 @@ def _teardown_webrtc():
         for pc in list(_active_peer_connections):
             await _close_peer(pc)
         _cancel_pending_stop()
-        _release_player()
+        receiving_task = _release_player()
+        if receiving_task is not None:
+            await receiving_task
 
     with _webrtc_lock:
         loop, thread = _webrtc_loop, _webrtc_thread
@@ -450,7 +492,8 @@ async def _monitor_player_health():
             continue
         player = _webrtc_player
         relay = _webrtc_relay
-        if player is None or relay is None or player.video is None:
+        video = _webrtc_video
+        if player is None or relay is None or video is None:
             misses += 1
             if misses >= HEALTH_MAX_MISSES:
                 print("WEBRTC: camera pipeline unavailable; restarting player", flush=True)
@@ -459,7 +502,7 @@ async def _monitor_player_health():
             continue
         probe = None
         try:
-            probe = relay.subscribe(player.video)
+            probe = relay.subscribe(video)
             await asyncio.wait_for(probe.recv(), timeout=HEALTH_RECV_TIMEOUT_S)
             misses = 0
         except Exception:
@@ -536,7 +579,7 @@ def webrtc_offer():
         return Response("Camera connection failed", status=503, mimetype="text/plain")
 
     async def _handle():
-        pc = RTCPeerConnection()
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         _active_peer_connections.add(pc)
         _pc_started[id(pc)] = time.monotonic()
         _cancel_pending_stop()
@@ -548,56 +591,29 @@ def webrtc_offer():
 
         try:
             _init_player_if_missing()
-            if _webrtc_player.video is None:
+            if _webrtc_video is None:
                 raise RuntimeError("Camera source has no video")
-            pc.addTrack(_webrtc_relay.subscribe(_webrtc_player.video))
-            return await create_offer(pc)
+            track = _webrtc_relay.subscribe(_webrtc_video)
+            transceiver = pc.addTransceiver(track, direction="sendonly")
+            # The relay passes through H.264 packets from the camera.
+            transceiver.setCodecPreferences([
+                codec for codec in RTCRtpSender.getCapabilities("video").codecs
+                if codec.mimeType in {"video/H264", "video/rtx"}
+            ])
+            await pc.setLocalDescription(await pc.createOffer())
+
+            if pc not in _active_peer_connections:
+                raise RuntimeError("Camera peer closed before offer was ready")
+            pc_id = uuid.uuid4().hex
+            _pending_peer_connections[pc_id] = (pc, time.monotonic())
+            return {
+                "sdp": pc.localDescription.sdp,
+                "type": pc.localDescription.type,
+                "pc_id": pc_id,
+            }
         except (Exception, asyncio.CancelledError):
             await _close_peer(pc)
             raise
-
-    async def create_offer(pc):
-        offer = await pc.createOffer()
-
-        # Strip VP8 from the SDP offer before setting it, so Chrome is
-        # forced to pick H.264. Chrome always prefers VP8, but our raw
-        # H.264 packets won't decode under a VP8 codec — every frame
-        # gets dropped.
-        sdp = offer.sdp
-        vp8_pt_match = re.search(r"a=rtpmap:(\d+) VP8/", sdp)
-        if vp8_pt_match:
-            vp8_pt = vp8_pt_match.group(1)
-            sdp = re.sub(rf"a=rtpmap:{vp8_pt} VP8/\d+\r\n", "", sdp)
-            sdp = re.sub(rf"a=rtcp-fb:{vp8_pt} [^\r]*\r\n", "", sdp)
-            sdp = re.sub(rf"a=fmtp:{vp8_pt}[^\r]*\r\n", "", sdp)
-            # Remove VP8's RTX payload type (VP8 + next PT is RTX by aiortc)
-            sdp = re.sub(rf"a=rtpmap:\d+ rtx/\d+\r\n.*?a=fmtp:\d+ apt={vp8_pt}\r\n",
-                         "", sdp, flags=re.DOTALL)
-            # Clean the m= line to only list H.264 payload types
-            remaining_pts = re.findall(r"a=rtpmap:(\d+) (H264|rtx)/", sdp)
-            pt_list = [pt for pt, _ in remaining_pts]
-            if pt_list:
-                sdp = re.sub(r"m=video \d+ UDP/TLS/RTP/SAVPF[^\r]*",
-                             f"m=video 0 UDP/TLS/RTP/SAVPF " + " ".join(pt_list), sdp)
-        offer.sdp = sdp
-
-        await pc.setLocalDescription(offer)
-
-        for _ in range(100):
-            if pc.iceGatheringState == "complete":
-                break
-            await asyncio.sleep(0.05)
-
-        if pc not in _active_peer_connections:
-            raise RuntimeError("Camera peer closed before offer was ready")
-        pc_id = uuid.uuid4().hex
-        _pending_peer_connections[pc_id] = (pc, time.monotonic())
-
-        return {
-            "sdp": pc.localDescription.sdp,
-            "type": pc.localDescription.type,
-            "pc_id": pc_id,
-        }
 
     future = None
     try:
