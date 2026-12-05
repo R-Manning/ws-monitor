@@ -29,14 +29,12 @@ from paths import get_db_path
 from database import connect, initialize
 from metrics import get_metrics
 from telegramalert import send_message
-from threading import Lock, Timer
+from threading import Lock
 
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.contrib.media import MediaPlayer, MediaRelay
 
 # Track viewers and manage the WebRTC session lazily
-active_viewers = 0
-_viewers_lock = Lock()
 _idle_stop_timer = None
 IDLE_GRACE_S = 10  # wait this long after last viewer disconnects before stopping the stream
 
@@ -72,7 +70,7 @@ _webrtc_relay = None        # aiortc MediaRelay — fan-out to multiple viewers
 _webrtc_lock = Lock()
 _webrtc_loop = None         # asyncio event loop for aiortc
 _webrtc_thread = None       # daemon thread running the event loop
-_webrtc_supervisors_running = False
+_webrtc_supervisors = []
 _active_peer_connections = set()
 _pending_peer_connections = {}
 _pc_started: Dict[int, float] = {}       # id(pc) -> creation time, for stale cleanup
@@ -313,118 +311,96 @@ def _stop_player_tracks(player):
 
 
 def _ensure_webrtc_running():
-    """Start the RTSP MediaPlayer and asyncio loop on first viewer."""
-    global _webrtc_player, _webrtc_relay, _webrtc_loop, _webrtc_thread
+    """Start the asyncio loop once. Peer and player state stays on that loop."""
+    global _webrtc_loop, _webrtc_thread
 
     with _webrtc_lock:
-        if _webrtc_player is not None:
+        if _webrtc_loop is not None:
             return
-
-        # Reuse a live loop (e.g. after a restart); only build a new one if the
-        # previous loop was stopped during teardown.
-        if _webrtc_loop is None or _webrtc_loop.is_closed():
-            _webrtc_loop = asyncio.new_event_loop()
-
-            def _run_loop():
-                asyncio.set_event_loop(_webrtc_loop)
-                _webrtc_loop.run_forever()
-
-            _webrtc_thread = threading.Thread(target=_run_loop, daemon=True)
-            _webrtc_thread.start()
-
-        try:
-            future = asyncio.run_coroutine_threadsafe(
-                _init_player_if_missing(), _webrtc_loop
-            )
-            future.result(timeout=15)
-        except Exception as exc:
-            print(f"WEBRTC: player init failed: {type(exc).__name__}", flush=True)
-            return
-
-        # Launch camera-health monitor + stale-peer sweeper on the loop.
-        _webrtc_loop.call_soon_threadsafe(_start_supervisors)
+        loop = _webrtc_loop = asyncio.new_event_loop()
+        loop.call_soon(_start_supervisors)
+        _webrtc_thread = threading.Thread(target=loop.run_forever, daemon=True)
+        _webrtc_thread.start()
 
 
-async def _init_player_if_missing():
-    """Create the MediaPlayer (and relay) on the running loop if absent."""
+def _init_player_if_missing():
     global _webrtc_player, _webrtc_relay
     if _webrtc_player is None:
-        _webrtc_player = MediaPlayer(RTSP_URL, decode=False)
+        _webrtc_player = MediaPlayer(RTSP_URL, decode=False, timeout=(5, 5))
     if _webrtc_relay is None:
         _webrtc_relay = MediaRelay()
 
 
-def _teardown_webrtc():
-    """Close the RTSP player and event loop when no viewers remain."""
-    global _webrtc_player, _webrtc_relay, _webrtc_loop, _webrtc_thread
-    global _webrtc_supervisors_running
+def _release_player():
+    global _webrtc_player, _webrtc_relay
 
-    with _webrtc_lock:
-        if _webrtc_player is None:
-            _webrtc_supervisors_running = False
-            return
-
-        loop = _webrtc_loop
-        thread = _webrtc_thread
-
-        # Close all active peer connections
-        for pc in list(_active_peer_connections):
-            try:
-                future = asyncio.run_coroutine_threadsafe(pc.close(), loop)
-                future.result(timeout=5)
-            except Exception:
-                pass
-        _active_peer_connections.clear()
-        _pc_started.clear()
-        _pending_peer_connections.clear()
-
-        # Stop MediaPlayer tracks BEFORE the loop stops (prevents a busy loop on stop).
-        _stop_player_tracks(_webrtc_player)
-
-        # Stop the event loop (this tears down MediaPlayer tracks)
-        try:
-            loop.call_soon_threadsafe(loop.stop)
-            thread.join(timeout=5)
-        except Exception:
-            pass
-
-        # Null out references — GC handles MediaPlayer/Relay cleanup
-        _webrtc_player = None
-        _webrtc_relay = None
-        _webrtc_loop = None
-        _webrtc_thread = None
-        _webrtc_supervisors_running = False
-
-
-def _schedule_stop_if_idle():
-    """Schedule a stop in IDLE_GRACE_S seconds, but cancel if a viewer arrives."""
-    global _idle_stop_timer
-    if _idle_stop_timer is not None:
-        try:
-            _idle_stop_timer.cancel()
-        except Exception:
-            pass
-        _idle_stop_timer = None
-
-    def _maybe_stop():
-        with _viewers_lock:
-            if active_viewers == 0:
-                _teardown_webrtc()
-
-    _idle_stop_timer = Timer(IDLE_GRACE_S, _maybe_stop)
-    _idle_stop_timer.daemon = True
-    _idle_stop_timer.start()
+    _stop_player_tracks(_webrtc_player)
+    _webrtc_player = None
+    _webrtc_relay = None
 
 
 def _cancel_pending_stop():
-    """Cancel any scheduled idle stop (a new viewer arrived)."""
     global _idle_stop_timer
     if _idle_stop_timer is not None:
-        try:
-            _idle_stop_timer.cancel()
-        except Exception:
-            pass
+        _idle_stop_timer.cancel()
         _idle_stop_timer = None
+
+
+def _schedule_stop_if_idle():
+    global _idle_stop_timer
+    _cancel_pending_stop()
+
+    def stop_if_idle():
+        _cancel_pending_stop()
+        if not _active_peer_connections:
+            _release_player()
+
+    _idle_stop_timer = asyncio.get_running_loop().call_later(IDLE_GRACE_S, stop_if_idle)
+
+
+async def _close_peer(pc):
+    """Unregister before closing so subsequent state events cannot close it twice."""
+    if pc not in _active_peer_connections:
+        return
+    _active_peer_connections.remove(pc)
+    _pc_started.pop(id(pc), None)
+    for pc_id, (pending_peer, _) in list(_pending_peer_connections.items()):
+        if pending_peer is pc:
+            del _pending_peer_connections[pc_id]
+    if not _active_peer_connections:
+        _schedule_stop_if_idle()
+    try:
+        await pc.close()
+    except Exception as exc:
+        print(f"WEBRTC: peer cleanup failed: {type(exc).__name__}", flush=True)
+
+
+def _teardown_webrtc():
+    """Stop the camera and supervisors before closing the WebRTC event loop."""
+    global _webrtc_loop, _webrtc_thread
+
+    async def shutdown():
+        for task in _webrtc_supervisors:
+            task.cancel()
+        await asyncio.gather(*_webrtc_supervisors, return_exceptions=True)
+        _webrtc_supervisors.clear()
+        for pc in list(_active_peer_connections):
+            await _close_peer(pc)
+        _cancel_pending_stop()
+        _release_player()
+
+    with _webrtc_lock:
+        loop, thread = _webrtc_loop, _webrtc_thread
+        if loop is None:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(shutdown(), loop).result(timeout=8)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            if not thread.is_alive():
+                loop.close()
+                _webrtc_loop = _webrtc_thread = None
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -432,51 +408,22 @@ def _cancel_pending_stop():
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _start_supervisors():
-    """Launch background coroutines on the WebRTC loop (runs on the loop)."""
-    global _webrtc_supervisors_running
-    if _webrtc_supervisors_running:
-        return
-    _webrtc_supervisors_running = True
-
-    async def _launch():
-        asyncio.create_task(_monitor_player_health())
-        asyncio.create_task(_sweep_stale_peers())
-
-    asyncio.ensure_future(_launch())
+    """Track the camera-health and stale-peer tasks so shutdown can await them."""
+    _webrtc_supervisors.extend((
+        asyncio.create_task(_monitor_player_health()),
+        asyncio.create_task(_sweep_stale_peers()),
+    ))
 
 
 async def _restart_player():
-    """Drop stale peer connections and recreate relay/player in-place.
-
-    Runs on the WebRTC loop; browsers retry within ~3s and get a fresh relay.
-    """
-    global _webrtc_player, _webrtc_relay
-
+    """Close existing peers and reopen the camera for reconnecting browsers."""
     for pc in list(_active_peer_connections):
-        try:
-            await pc.close()
-        except Exception:
-            pass
-    _active_peer_connections.clear()
-    _pc_started.clear()
-    _pending_peer_connections.clear()
-
-    if _webrtc_player is not None:
-        _stop_player_tracks(_webrtc_player)
-        _webrtc_player = None
-    if _webrtc_relay is not None:
-        try:
-            await _webrtc_relay.stop()
-        except Exception:
-            pass
-        _webrtc_relay = None
-
+        await _close_peer(pc)
+    _release_player()
     try:
-        _webrtc_relay = MediaRelay()
-        _webrtc_player = MediaPlayer(RTSP_URL, decode=False)
+        _init_player_if_missing()
     except Exception as exc:
         print(f"WEBRTC: player restart failed: {type(exc).__name__}", flush=True)
-        _webrtc_player = None
 
 
 async def _monitor_player_health():
@@ -485,6 +432,9 @@ async def _monitor_player_health():
     misses = 0
     while True:
         await asyncio.sleep(HEALTH_CHECK_INTERVAL_S)
+        if not _active_peer_connections:
+            misses = 0
+            continue
         player = _webrtc_player
         relay = _webrtc_relay
         if player is None or relay is None or player.video is None:
@@ -507,6 +457,9 @@ async def _monitor_player_health():
                     probe.stop()
                 except Exception:
                     pass
+        if player is not _webrtc_player or not _active_peer_connections:
+            misses = 0
+            continue
         if misses >= HEALTH_MAX_MISSES:
             print("WEBRTC: camera pipeline stalled; restarting player", flush=True)
             await _restart_player()
@@ -521,34 +474,14 @@ async def _sweep_stale_peers():
     """
     while True:
         await asyncio.sleep(SWEEP_INTERVAL_S)
-        now = time.time()
-
-        # Unanswered offers (signaling abandoned mid-handshake)
-        for pc_id in list(_pending_peer_connections):
-            entry = _pending_peer_connections.get(pc_id)
-            if entry is None:
-                continue
-            pc, ts = entry
-            if now - ts > PENDING_PEER_TTL_S:
-                _pending_peer_connections.pop(pc_id, None)
-                _active_peer_connections.discard(pc)
-                _pc_started.pop(id(pc), None)
-                try:
-                    await pc.close()
-                except Exception:
-                    pass
-
-        # Active PCs stuck before they ever connected
+        now = time.monotonic()
+        for pc, offered_at in list(_pending_peer_connections.values()):
+            if now - offered_at > PENDING_PEER_TTL_S:
+                await _close_peer(pc)
         for pc in list(_active_peer_connections):
             if pc.connectionState in ("new", "connecting"):
-                ts = _pc_started.get(id(pc))
-                if ts is not None and now - ts > STUCK_PEER_TTL_S:
-                    _active_peer_connections.discard(pc)
-                    _pc_started.pop(id(pc), None)
-                    try:
-                        await pc.close()
-                    except Exception:
-                        pass
+                if now - _pc_started[id(pc)] > STUCK_PEER_TTL_S:
+                    await _close_peer(pc)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -573,32 +506,27 @@ def webrtc_offer():
         return Response("Camera connection failed", status=503, mimetype="text/plain")
 
     async def _handle():
-        global active_viewers
         pc = RTCPeerConnection()
         _active_peer_connections.add(pc)
-        _pc_started[id(pc)] = time.time()
+        _pc_started[id(pc)] = time.monotonic()
+        _cancel_pending_stop()
 
         @pc.on("connectionstatechange")
         async def on_connectionstatechange():
-            global active_viewers
             if pc.connectionState in ("failed", "closed", "disconnected"):
-                _active_peer_connections.discard(pc)
-                _pc_started.pop(id(pc), None)
-                with _viewers_lock:
-                    active_viewers = max(0, active_viewers - 1)
-                    if active_viewers == 0:
-                        _schedule_stop_if_idle()
-                try:
-                    await pc.close()
-                except Exception:
-                    pass
+                await _close_peer(pc)
 
-        with _webrtc_lock:
-            if _webrtc_relay is None or _webrtc_player is None:
-                await pc.close()
-                return {"error": "Camera not ready"}
+        try:
+            _init_player_if_missing()
+            if _webrtc_player.video is None:
+                raise RuntimeError("Camera source has no video")
             pc.addTrack(_webrtc_relay.subscribe(_webrtc_player.video))
+            return await create_offer(pc)
+        except (Exception, asyncio.CancelledError):
+            await _close_peer(pc)
+            raise
 
+    async def create_offer(pc):
         offer = await pc.createOffer()
 
         # Strip VP8 from the SDP offer before setting it, so Chrome is
@@ -630,14 +558,10 @@ def webrtc_offer():
                 break
             await asyncio.sleep(0.05)
 
-        # Store the PC so the answer endpoint can find it
+        if pc not in _active_peer_connections:
+            raise RuntimeError("Camera peer closed before offer was ready")
         pc_id = uuid.uuid4().hex
-        _pending_peer_connections[pc_id] = (pc, time.time())
-
-        # Mark viewer connected
-        with _viewers_lock:
-            active_viewers += 1
-            _cancel_pending_stop()
+        _pending_peer_connections[pc_id] = (pc, time.monotonic())
 
         return {
             "sdp": pc.localDescription.sdp,
@@ -645,10 +569,13 @@ def webrtc_offer():
             "pc_id": pc_id,
         }
 
+    future = None
     try:
         future = asyncio.run_coroutine_threadsafe(_handle(), _webrtc_loop)
-        result = future.result(timeout=10)
+        result = future.result(timeout=15)
     except Exception as exc:
+        if future is not None:
+            future.cancel()
         print(f"WEBRTC: offer failed: {type(exc).__name__}", flush=True)
         return Response(
             json.dumps({"error": "WebRTC offer failed"}),
@@ -681,24 +608,36 @@ def webrtc_answer():
     answer = RTCSessionDescription(sdp=params["sdp"], type="answer")
     pc_id = params["pc_id"]
 
-    entry = _pending_peer_connections.pop(pc_id, None)
-    pc = entry[0] if entry else None
-    if pc is None:
-        return Response(json.dumps({"error": "Unknown PC"}), status=404, mimetype="application/json")
-
     async def _handle():
-        await pc.setRemoteDescription(answer)
+        entry = _pending_peer_connections.pop(pc_id, None)
+        if entry is None:
+            return False
+        pc = entry[0]
+        try:
+            await pc.setRemoteDescription(answer)
+        except (Exception, asyncio.CancelledError):
+            await _close_peer(pc)
+            raise
+        return True
 
+    if _webrtc_loop is None:
+        return Response(json.dumps({"error": "Unknown PC"}), status=404, mimetype="application/json")
+    future = None
     try:
         future = asyncio.run_coroutine_threadsafe(_handle(), _webrtc_loop)
-        future.result(timeout=5)
+        applied = future.result(timeout=5)
     except Exception as exc:
+        if future is not None:
+            future.cancel()
         print(f"WEBRTC: answer failed: {type(exc).__name__}", flush=True)
         return Response(
             json.dumps({"error": "WebRTC answer failed"}),
             status=500,
             mimetype="application/json",
         )
+
+    if not applied:
+        return Response(json.dumps({"error": "Unknown PC"}), status=404, mimetype="application/json")
 
     return Response(
         json.dumps({"ok": True}),
@@ -718,7 +657,7 @@ def healthz():
             "status": "ok",
             "webrtc_player": _webrtc_player is not None,
             "webrtc_loop_alive": bool(_webrtc_loop is not None and _webrtc_loop.is_running()),
-            "viewers": active_viewers,
+            "viewers": len(_active_peer_connections),
             "active_peers": len(_active_peer_connections),
         }),
         mimetype="application/json",

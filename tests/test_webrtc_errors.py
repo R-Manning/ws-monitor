@@ -5,8 +5,10 @@ import io
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -58,7 +60,7 @@ class WebRTCErrorTests(unittest.TestCase):
             raise RuntimeError(self.camera_url)
 
         log = io.StringIO()
-        with patch.dict(self.dashboard._pending_peer_connections, {"test-peer": (object(), 0)}):
+        with patch.object(self.dashboard, "_webrtc_loop", object()):
             with patch.object(self.dashboard.asyncio, "run_coroutine_threadsafe", side_effect=fail_signaling):
                 with contextlib.redirect_stdout(log):
                     response = self.client.post("/webrtc/answer", json={
@@ -73,3 +75,67 @@ class WebRTCErrorTests(unittest.TestCase):
         response = self.client.post("/webrtc/answer", json={"type": self.camera_url})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json, {"error": "Invalid WebRTC answer"})
+
+    def test_failed_peer_does_not_schedule_shutdown_with_another_viewer(self):
+        class Peer:
+            def __init__(self):
+                self.connectionState = "new"
+
+            def on(self, _name):
+                def register(callback):
+                    self.callback = callback
+                    return callback
+                return register
+
+            def addTrack(self, _track):
+                pass
+
+            async def createOffer(self):
+                return SimpleNamespace(sdp="test", type="offer")
+
+            async def setLocalDescription(self, offer):
+                self.localDescription = offer
+                self.iceGatheringState = "complete"
+
+            async def close(self):
+                if self.connectionState != "closed":
+                    self.connectionState = "closed"
+                    await self.callback()
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever)
+        thread.start()
+        try:
+            with patch.multiple(
+                self.dashboard,
+                CAMERA_ENABLED=True,
+                RTCPeerConnection=Peer,
+                _webrtc_loop=loop,
+                _webrtc_player=SimpleNamespace(video=object()),
+                _webrtc_relay=SimpleNamespace(subscribe=lambda video: video),
+                _active_peer_connections=set(),
+                _pending_peer_connections={},
+                _pc_started={},
+            ), patch.object(self.dashboard, "_schedule_stop_if_idle") as idle:
+                offers = [self.client.get("/webrtc/offer").json for _ in range(2)]
+                pending = self.dashboard._pending_peer_connections
+                failed = pending[offers[0]["pc_id"]][0]
+                survivor = pending[offers[1]["pc_id"]][0]
+
+                async def disconnect(peer):
+                    peer.connectionState = "failed"
+                    await peer.callback()
+
+                asyncio.run_coroutine_threadsafe(disconnect(failed), loop).result(timeout=5)
+                self.assertEqual(self.dashboard._active_peer_connections, {survivor})
+                self.assertNotIn(offers[0]["pc_id"], pending)
+                idle.assert_not_called()
+
+                asyncio.run_coroutine_threadsafe(disconnect(survivor), loop).result(timeout=5)
+                self.assertFalse(self.dashboard._active_peer_connections)
+                self.assertFalse(pending)
+                idle.assert_called_once()
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+            loop.close()
