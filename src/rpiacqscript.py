@@ -10,14 +10,6 @@ from database import connect, delete_older_than, diagnose as diagnose_database, 
 from logging_setup import configure_logging
 from sensors import create_reader
 
-try:
-    from watchdog import sensor_health_check, stuck_sensor_check, watchdog
-except ImportError:  # Alerting is optional and must not disable collection.
-    sensor_health_check = None
-    stuck_sensor_check = None
-    watchdog = None
-
-
 def _c_to_f(value: Any, low: float, high: float) -> Optional[float]:
     if not isinstance(value, (int, float)):
         return None
@@ -49,6 +41,9 @@ def read_with_retries(reader: Any, retries: int, logger: Any) -> Dict[str, Optio
 
 
 def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose: bool = False) -> int:
+    # The CLI loads .env before run(), including settings read by the watchdog.
+    from watchdog import sensor_health_check, stuck_sensor_check, watchdog
+
     logger = configure_logging(config.log_level)
     reader = create_reader(config.sensor_mode)
     conn = connect(config.db_path)
@@ -61,7 +56,7 @@ def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose
             print({"db_path": str(config.db_path), **diagnose_database(conn),
                    "sensor_mode": type(reader).__name__, "sensors": reader.diagnose()})
             return 0
-        interval, history = sync_runtime_settings(conn)
+        interval, history = sync_runtime_settings(conn, config.sample_interval, config.history_days)
         delete_older_than(conn, history)
         count = 0
         stopped = False
@@ -77,29 +72,26 @@ def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose
         while not stopped and (samples is None or count < samples) and not (once and count):
             values = read_with_retries(reader, config.retries, logger)
             insert_sample(conn, values)
-            if sensor_health_check is not None:
-                bad = {name for name, value in values.items() if value is None}
-                try:
-                    sensor_health_check(bad)
-                except Exception:
-                    logger.exception("sensor health alert failed")
-            if stuck_sensor_check is not None:
-                try:
-                    stuck_sensor_check(values, str(config.db_path))
-                except Exception:
-                    logger.exception("stuck-sensor check failed")
-            if watchdog is not None:
-                try:
-                    watchdog(str(config.db_path))
-                except Exception:
-                    logger.exception("threshold alert failed")
+            try:
+                watchdog(str(config.db_path))
+            except Exception:
+                logger.exception("threshold alert failed")
+            try:
+                sensor_health_check({name for name, value in values.items() if value is None})
+            except Exception:
+                logger.exception("sensor health alert failed")
+            try:
+                stuck_sensor_check(values, str(config.db_path))
+            except Exception:
+                logger.exception("stuck-sensor check failed")
             logger.info("sample %d: %s", count + 1, values)
             count += 1
             if time.monotonic() - last_retention_cleanup >= 86400.0:
                 delete_older_than(conn, history)
                 last_retention_cleanup = time.monotonic()
             next_tick += max(2.0, interval)
-            time.sleep(max(0.0, next_tick - time.monotonic()))
+            if not stopped and not once and (samples is None or count < samples):
+                time.sleep(max(0.0, next_tick - time.monotonic()))
         return 0
     finally:
         conn.close()

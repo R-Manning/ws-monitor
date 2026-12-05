@@ -1,5 +1,6 @@
 """Database-backed current and rate metrics shared by the app and watchdog."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -23,9 +24,17 @@ def _rounded(value: Optional[float]) -> Optional[float]:
     return None if value is None else round(value, 1)
 
 
-def get_metrics(
-    db_path: Union[str, Path], ensure_schema: bool = True
-) -> list[dict]:
+@dataclass(frozen=True)
+class MetricSnapshot:
+    rows: list[dict]
+    last_sample: Optional[str]
+    age_seconds: Optional[float]
+    fresh: bool
+
+
+def get_metric_snapshot(
+    db_path: Union[str, Path], ensure_schema: bool = True, *, now: Optional[datetime] = None
+) -> MetricSnapshot:
     """Return dashboard metrics without importing Dash or pandas."""
     with connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
@@ -48,7 +57,15 @@ def get_metrics(
     rows.reverse()
     current: dict[str, Optional[float]] = {label: None for _, label in METRIC_COLUMNS}
     rates: dict[str, Optional[float]] = {label: None for _, label in METRIC_COLUMNS}
-    if rows:
+    last_sample = rows[-1]["datetime"] if rows else None
+    age_seconds = None
+    if last_sample is not None:
+        try:
+            age_seconds = ((now or datetime.now()) - datetime.fromisoformat(last_sample)).total_seconds()
+        except (TypeError, ValueError):
+            pass
+    fresh = age_seconds is not None and 0 <= age_seconds <= max(30, 3 * sample_period)
+    if fresh:
         for column, label in METRIC_COLUMNS:
             current[label] = _number(rows[-1][column])
         if len(rows) > 1:
@@ -66,7 +83,14 @@ def get_metrics(
                     if newest is not None and oldest is not None:
                         rates[label] = (newest - oldest) / elapsed
 
-    return [
+    values = [
         {"Data-Type": "Current Values", **{k: _rounded(v) for k, v in current.items()}},
         {"Data-Type": "Rate/minute", **{k: _rounded(v) for k, v in rates.items()}},
     ]
+    return MetricSnapshot(values, last_sample, age_seconds, fresh)
+
+
+def get_metrics(
+    db_path: Union[str, Path], ensure_schema: bool = True, *, now: Optional[datetime] = None
+) -> list[dict]:
+    return get_metric_snapshot(db_path, ensure_schema=ensure_schema, now=now).rows

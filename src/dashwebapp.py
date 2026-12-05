@@ -1,5 +1,6 @@
 # dash_app.py
 import os
+import hmac
 import time
 import threading
 import sqlite3
@@ -27,7 +28,7 @@ from dash.dependencies import ClientsideFunction
 from flask import Response, request
 from paths import get_db_path
 from database import connect, initialize
-from metrics import get_metrics
+from metrics import MetricSnapshot, get_metric_snapshot
 from telegramalert import send_message
 from threading import Lock, Timer
 
@@ -61,6 +62,11 @@ DATA_COLS = ["datetime", "flueF", "sttF", "tempF", "humid"]
 RTSP_URL = os.getenv("WYZE_RTSP_URL")
 CAMERA_ENABLED = os.getenv("WSM_CAMERA_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 CAMERA_ENABLED = CAMERA_ENABLED and bool(RTSP_URL)
+DASHBOARD_BIND = os.getenv("WSM_DASHBOARD_BIND", "0.0.0.0")
+DASHBOARD_USERNAME = os.getenv("WSM_DASHBOARD_USERNAME", "stove")
+DASHBOARD_PASSWORD = os.getenv("WSM_DASHBOARD_PASSWORD", "")
+_test_alert_lock = Lock()
+_next_test_alert = float("-inf")
 
 RECONNECT_DELAY_S = float(os.getenv("RECONNECT_DELAY_S", "3"))
 
@@ -90,11 +96,11 @@ HEALTH_MAX_MISSES = 2
 # ──────────────────────────────────────────────────────────────────────────────
 # Settings cache (re-reads DB at most once per minute)
 # ──────────────────────────────────────────────────────────────────────────────
-_settings_cache: Optional[Tuple[float, Tuple[int, int]]] = None
+_settings_cache: Optional[Tuple[float, Tuple[float, int]]] = None
 _SETTINGS_CACHE_TTL = 60.0
 
 
-def get_settings_cached() -> Tuple[int, int]:
+def get_settings_cached() -> Tuple[float, int]:
     """Return (sample_period_s, rate_window_s) from settings table, cached for 60s."""
     global _settings_cache
     now = time.monotonic()
@@ -106,13 +112,12 @@ def get_settings_cached() -> Tuple[int, int]:
     return _settings_cache[1]
 
 
-def _get_settings_raw() -> Tuple[int, int]:
+def _get_settings_raw() -> Tuple[float, int]:
     with connect(DB_PATH) as conn:
-        initialize(conn)
         row = conn.execute(f"SELECT * FROM {SETTINGS_TABLE} LIMIT 1;").fetchone()
     if row is None:
         return 5, 60
-    sample_period_s = int(row[0])
+    sample_period_s = float(row[0])
     rate_window_s = int(row[3]) if len(row) >= 4 else 60
     return sample_period_s, rate_window_s
 
@@ -127,7 +132,6 @@ def _sql_rows(sql: str, params: tuple) -> List[Dict[str, Any]]:
     """Run a read query and return a list of dicts (replaces pandas.read_sql_query)."""
     with connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
-        initialize(conn)
         return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
 
@@ -135,7 +139,7 @@ def get_downsampled(timeframe_minutes: int) -> List[Dict[str, Any]]:
     """AVG-downsampled data covering the full window (<= MAX_POINTS rows)."""
     window_s = max(60, int(timeframe_minutes) * 60)
     sample_period_s, _ = get_settings_cached()
-    sample_period_s = max(1, int(sample_period_s))
+    sample_period_s = max(1, math.ceil(sample_period_s))
     bucket_s = max(sample_period_s, math.ceil(window_s / MAX_POINTS))
 
     sql = f"""
@@ -277,9 +281,10 @@ def _stuck_sensors() -> set:
         return set()
 
 
-def update_metrics() -> list[dict]:
+def update_metrics(snapshot: Optional[MetricSnapshot] = None) -> list[dict]:
     """Return current values and rate/min rows without pandas."""
-    rows = get_metrics(DB_PATH, ensure_schema=False)
+    snapshot = snapshot or get_metric_snapshot(DB_PATH, ensure_schema=False)
+    rows = snapshot.rows
     stuck = _stuck_sensors()
     if stuck and rows:
         for label, sensor in _STUCK_SENSOR_MAP.items():
@@ -290,6 +295,14 @@ def update_metrics() -> list[dict]:
         {key: ("Unavailable" if value is None else value) for key, value in row.items()}
         for row in rows
     ]
+
+
+def sample_status_message(snapshot: MetricSnapshot) -> str:
+    if snapshot.last_sample is None:
+        return "Waiting for sensor readings."
+    if not snapshot.fresh:
+        return f"Sensor readings unavailable. Last sample {snapshot.last_sample}."
+    return f"Last sample {int(snapshot.age_seconds)} seconds ago."
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -560,6 +573,23 @@ app = Dash(__name__, title="Wood Stove Monitor", update_title=None,
 server = app.server  # <-- get the Flask app from Dash
 
 
+@server.before_request
+def protect_dashboard():
+    if not DASHBOARD_PASSWORD:
+        return None
+    # The bundled systemd liveness probe accesses the dashboard over loopback.
+    if request.path == "/_healthz" and request.remote_addr in {"127.0.0.1", "::1"}:
+        return None
+    auth = request.authorization
+    if auth is not None and auth.type == "basic":
+        username_ok = hmac.compare_digest((auth.username or "").encode(), DASHBOARD_USERNAME.encode())
+        password_ok = hmac.compare_digest((auth.password or "").encode(), DASHBOARD_PASSWORD.encode())
+        if username_ok and password_ok:
+            return None
+    return Response("Dashboard login required", status=401,
+                    headers={"WWW-Authenticate": 'Basic realm="Wood Stove Monitor", charset="UTF-8"'})
+
+
 @server.route("/webrtc/offer", methods=["GET"])
 def webrtc_offer():
     """Server-initiated: create a PC with a video track, return an SDP offer."""
@@ -725,6 +755,20 @@ def healthz():
     )
 
 
+@server.route("/_readyz", methods=["GET"])
+def readyz():
+    """Report whether the collector has written a recent sample."""
+    try:
+        snapshot = get_metric_snapshot(DB_PATH, ensure_schema=False)
+    except sqlite3.Error:
+        return {"status": "unavailable"}, 503
+    return {
+        "status": "fresh" if snapshot.fresh else "stale",
+        "last_sample": snapshot.last_sample,
+        "age_seconds": snapshot.age_seconds,
+    }, 200 if snapshot.fresh else 503
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Dash App
 # ──────────────────────────────────────────────────────────────────────────────
@@ -743,6 +787,11 @@ app.layout = dmc.MantineProvider(
                     [
                         dmc.Col(
                             [
+                                html.Div(
+                                    id="sample-status",
+                                    role="status",
+                                    style={"textAlign": "center", "fontSize": "13px", "padding": "4px"},
+                                ),
                                 dash_table.DataTable(
                                     id="metrics",
                                     data=update_metrics(),
@@ -1132,7 +1181,7 @@ app.layout = dmc.MantineProvider(
                # Interval is set dynamically from settings via callback below
                 dcc.Interval(
                     id="interval-component",
-                    interval=_get_settings_raw()[0] * 1000,
+                    interval=int(_get_settings_raw()[0] * 1000),
                     n_intervals=0,
                 ),
                 dcc.Interval(
@@ -1151,7 +1200,7 @@ app.layout = dmc.MantineProvider(
 
 def main():
     try:
-        app.run(host="0.0.0.0", port=8050, debug=False)
+        app.run(host=DASHBOARD_BIND, port=8050, debug=False)
     finally:
         # Ensure clean shutdown
         _teardown_webrtc()
@@ -1206,11 +1255,16 @@ def refresh_graph(_n, timeframe_minutes, ui_flags):
 
 @app.callback(
     Output("metrics", "data"),
+    Output("sample-status", "children"),
     Input("interval-component", "n_intervals"),
     Input("ui-flags", "data"),
 )
 def refresh_metrics(_n, ui_flags):
-    rows = update_metrics()  # [{ "Data-Type": "...", "Flue (F)": ..., ... }, ...]
+    try:
+        snapshot = get_metric_snapshot(DB_PATH, ensure_schema=False)
+    except sqlite3.Error:
+        return [], html.Strong("Sensor readings unavailable. Could not read the database.")
+    rows = update_metrics(snapshot)
     compact = bool(ui_flags and ui_flags.get("compact"))
 
     if compact:
@@ -1232,7 +1286,8 @@ def refresh_metrics(_n, ui_flags):
             if "Data-Type" in r:
                 r["Data-Type"] = label_map.get(r["Data-Type"], r["Data-Type"])
 
-    return rows
+    message = sample_status_message(snapshot)
+    return rows, message if snapshot.fresh else html.Strong(message, style={"color": "tomato"})
 
 
 @app.callback(Output("interval-component", "interval"), Input("interval-component", "n_intervals"))
@@ -1242,7 +1297,7 @@ def refresh_interval(_n):
     propagate without restarting the app.
     """
     sample_period_s, _ = get_settings_cached()
-    return max(1, int(sample_period_s)) * 1000
+    return max(1000, int(sample_period_s * 1000))
 
 
 @app.callback(
@@ -1252,11 +1307,21 @@ def refresh_interval(_n):
 )
 def send_test_alert(_n_clicks) -> html.Span:
     """Send a verification message through the live Telegram pipeline."""
-    ts = time.strftime("%H:%M:%S")
+    global _next_test_alert
+    if not _test_alert_lock.acquire(blocking=False):
+        return html.Span("A test alert is already in progress.")
     try:
-        ok = send_message("Test alert from Wood Stove Monitor — Telegram pipeline OK.")
-    except Exception:
-        ok = False
+        now = time.monotonic()
+        if now < _next_test_alert:
+            return html.Span("Please wait before sending another test alert.")
+        _next_test_alert = now + 30
+        ts = time.strftime("%H:%M:%S")
+        try:
+            ok = send_message("Test alert from Wood Stove Monitor — Telegram pipeline OK.")
+        except Exception:
+            ok = False
+    finally:
+        _test_alert_lock.release()
     if ok:
         return html.Span(
             f"Sent at {ts} — check your Telegram",

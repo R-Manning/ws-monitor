@@ -1,4 +1,3 @@
-import datetime as dt
 import logging
 import os
 import threading
@@ -7,14 +6,6 @@ from collections import deque
 from pathlib import Path
 from typing import Dict, List, Tuple, Set, Optional, Deque
 
-"""including this here for testing purposes----
-
-from dotenv import load_dotenv
-from pathlib import Path
-import os
-
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-"""
 try:
     from telegramalert import send_message
 except ImportError:  # Alerting is optional and must not disable acquisition.
@@ -35,8 +26,6 @@ REPORT_RECOVERY = True              # send "[RECOVERY]" when sensor becomes OK
 ALERT_DELAY_SEC = int(2.5 * 60)     # main watchdog message min spacing
 
 DB_NAME = str(get_db_path())
-TABLE = "watchDog"                  # <- constant/whitelist identifiers
-COL_LAST_SENT = "emailtimelastsent"
 
 # Stuck-sensor detection: a channel reporting the exact same value for this
 # long while at least one other channel is moving is treated as frozen.
@@ -62,7 +51,7 @@ in_failure_state: Dict[str, bool] = {k: False for k in failure_counts}
 _stuck_windows: Dict[str, Deque[Tuple[float, Optional[float]]]] = {k: deque() for k in STUCK_SENSORS}
 _stuck_in_alert: Dict[str, bool] = {k: False for k in STUCK_SENSORS}
 _stuck_last_alert_time: Dict[str, float] = {k: 0.0 for k in STUCK_SENSORS}
-_stuck_persisted: Dict[str, bool] = {k: False for k in STUCK_SENSORS}
+_stuck_persisted: Dict[str, bool] = {}
 _stuck_value: Dict[str, Optional[float]] = {k: None for k in STUCK_SENSORS}
 
 _monotonic = time.monotonic  # localize for tiny perf win
@@ -86,64 +75,6 @@ def _ensure_database(path: str) -> None:
         _db_initialized.add(key)
 
 
-def _get_last_sent() -> dt.datetime:
-    """Returns last send time (localtime) stored in DB."""
-    _ensure_database(DB_NAME)
-    with connect(DB_NAME) as conn:
-        row = conn.execute(f"SELECT {COL_LAST_SENT} FROM {TABLE} LIMIT 1").fetchone()
-    if row is None or row[0] is None:
-        return dt.datetime.min
-    val = row[0]
-    if isinstance(val, dt.datetime):
-        return val
-    try:
-        return dt.datetime.fromisoformat(val)
-    except Exception:
-        # default far in past to allow sending if DB malformed
-        return dt.datetime.min
-
-
-def _update_last_sent() -> None:
-    """Update the last-sent timestamp in the watchdog table to the current local time."""
-    _ensure_database(DB_NAME)
-    with connect(DB_NAME) as conn:
-        conn.execute(
-            f"UPDATE {TABLE} SET {COL_LAST_SENT} = datetime('now','localtime')"
-        )
-        conn.commit()
-
-
-def _update_last_sent_for(db_path: str) -> None:
-    """Persist cooldown state for an explicitly selected database."""
-    _ensure_database(db_path)
-    with connect(db_path) as conn:
-        conn.execute(
-            f"UPDATE {TABLE} SET {COL_LAST_SENT} = datetime('now','localtime')"
-        )
-        conn.commit()
-
-
-def _get_last_sent_for(db_path: str) -> dt.datetime:
-    _ensure_database(db_path)
-    with connect(db_path) as conn:
-        row = conn.execute(f"SELECT {COL_LAST_SENT} FROM {TABLE} LIMIT 1").fetchone()
-    if row is None or row[0] is None:
-        return dt.datetime.min
-    try:
-        return row[0] if isinstance(row[0], dt.datetime) else dt.datetime.fromisoformat(row[0])
-    except (TypeError, ValueError):
-        return dt.datetime.min
-
-
-def _cooldown_window_open(
-    now_local: dt.datetime,
-    delay_sec: int = ALERT_DELAY_SEC,
-    db_path: Optional[str] = None,
-) -> bool:
-    last = _get_last_sent() if db_path is None else _get_last_sent_for(db_path)
-    return (now_local - last) >= dt.timedelta(seconds=delay_sec)
-
-
 # ---------- Message generation ----------
 def _fmt(v) -> str:
     """Format numeric values as ints if they look integral, else 1 decimal."""
@@ -155,69 +86,58 @@ def _fmt(v) -> str:
         return str(v)
 
 
-def _generate_message(metrics: Tuple[dict, dict]) -> str:
-    """
-    metrics[0]: current values dict
-    metrics[1]: rate/min dict
-    Keys include: 'Flue (F)', 'STT (F)', 'Room (F)', 'Humidity (%)'
-    """
+def _threshold_messages(metrics: Tuple[dict, dict]) -> Dict[str, str]:
     current, rate = metrics
+    rules = (
+        ("flue_high", current, K_FLUE, ">=", 425, "Flue High Temperature"),
+        ("flue_rising", rate, K_FLUE, ">=", 25, "Flue High Rate of Temperature Increase"),
+        ("stove_high", current, K_STT, ">=", 675, "Stove High Temperature"),
+        ("stove_rising", rate, K_STT, ">=", 25, "Stove High Rate of Temperature Increase"),
+        ("room_low", current, K_ROOM, "<=", 65, "Room Temperature Below Limit"),
+        ("room_high", current, K_ROOM, ">=", 85, "Room Temperature Above Limit"),
+        ("humid_high", current, K_HUM, ">=", 65, "Room High Humidity"),
+        ("humid_low", current, K_HUM, "<=", 20, "Room Low Humidity"),
+    )
 
-    # Declarative rules: (dict, key, comparator, threshold, label)
-    rules = [
-        (current, K_FLUE, ">=", 425, "Flue High Temperature"),
-        (rate,    K_FLUE, ">=", 25,  "Flue High Rate of Temperature Increase"),
-        (current, K_STT,  ">=", 675, "Stove High Temperature"),
-        (rate,    K_STT,  ">=", 25,  "Stove High Rate of Temperature Increase"),
-        (current, K_ROOM, "<=", 65,  "Room Temperature Below Limit"),
-        (current, K_ROOM, ">=", 85,  "Room Temperature Above Limit"),
-        (current, K_HUM,  ">=", 65,  "Room High Humidity"),
-        (current, K_HUM,  "<=", 20,  "Room Low Humidity"),
-    ]
-
-    lines: List[str] = []
-    for src, key, op, thresh, label in rules:
-        val = src.get(key, None)
-        if val is None:
-            continue
-        if (
-            (op == ">=" and val >= thresh) or
-            (op == "<=" and val <= thresh) or
-            (op == ">"  and val >  thresh) or
-            (op == "<"  and val <  thresh)
+    messages = {}
+    for rule, source, key, comparator, threshold, label in rules:
+        value = source.get(key)
+        if value is not None and (
+            (comparator == ">=" and value >= threshold)
+            or (comparator == "<=" and value <= threshold)
         ):
-            lines.append(f"{label}: {_fmt(val)}")
+            messages[rule] = f"{label}: {_fmt(value)}"
+    return messages
 
-    return "\n".join(lines)
 
-
-# ---------- Public API ----------
 def watchdog(db_path: Optional[str] = None) -> None:
-    """
-    Decide whether to send a consolidated alert based on thresholds and cooldown.
-    Optimization: only compute metrics if cooldown window is open.
-    """
-    now_local = dt.datetime.now()  # matches SQLite localtime()
-
+    """Send active threshold alerts, with an independent cooldown for each rule."""
+    path = db_path or DB_NAME
     try:
-        if not _cooldown_window_open(now_local, ALERT_DELAY_SEC, db_path):
-            return  # too soon; skip work entirely
-        path = db_path or DB_NAME
-        metrics = get_metrics(path, ensure_schema=False)  # only called if we *might* send
+        _ensure_database(path)
+        current, rate = get_metrics(path, ensure_schema=False)
+        messages = _threshold_messages((current, rate))
+        if not messages:
+            return
+        with connect(path) as conn:
+            last_sent = dict(conn.execute("SELECT rule, sent_at FROM threshold_cooldown"))
+        now = time.time()
+        due = {
+            rule: message for rule, message in messages.items()
+            if rule not in last_sent or not 0 <= now - last_sent[rule] < ALERT_DELAY_SEC
+        }
+        if due and send_message("\n".join(due.values())):
+            sent_at = time.time()
+            with connect(path) as conn:
+                conn.executemany(
+                    "INSERT INTO threshold_cooldown(rule, sent_at) VALUES (?, ?) "
+                    "ON CONFLICT(rule) DO UPDATE SET sent_at=excluded.sent_at",
+                    ((rule, sent_at) for rule in due),
+                )
+                # Keep the legacy dashboard's last-delivery timestamp populated.
+                conn.execute("UPDATE watchDog SET emailtimelastsent = datetime('now','localtime')")
     except Exception:
-        logger.exception("unable to evaluate threshold alert")
-        return
-    message = _generate_message((metrics[0], metrics[1]))
-
-    if message:
-        if send_message(message):
-            try:
-                if db_path:
-                    _update_last_sent_for(db_path)
-                else:
-                    _update_last_sent()
-            except Exception:
-                logger.exception("unable to persist alert cooldown")
+        logger.exception("unable to evaluate or record threshold alert")
 
 
 def sensor_health_check(bad_sensors: Set[str]) -> None:
@@ -265,7 +185,7 @@ def sensor_health_check(bad_sensors: Set[str]) -> None:
 def _sensor_frozen(sensor: str, now: float) -> bool:
     """True if the channel has held the exact same value for STUCK_WINDOW_S."""
     window = _stuck_windows[sensor]
-    if not window or now - window[0][0] < STUCK_WINDOW_S:
+    if len(window) < 2 or now - window[0][0] < STUCK_WINDOW_S:
         return False
     first = window[0][1]
     return all(value == first for _, value in window)
@@ -277,13 +197,13 @@ def _peer_active(sensor: str, now: float) -> bool:
         if peer == sensor:
             continue
         window = _stuck_windows[peer]
-        values = [value for _, value in window if value is not None]
+        values = [value for ts, value in window if now - ts <= STUCK_WINDOW_S]
         if len(values) >= 2 and (max(values) - min(values)) >= STUCK_PEER_DELTA_F:
             return True
     return False
 
 
-def _set_stuck_status(db_path: Optional[str], sensor: str, stuck: bool) -> None:
+def _set_stuck_status(db_path: Optional[str], sensor: str, stuck: bool) -> bool:
     """Persist the freeze flag for the dashboard tile indicator."""
     try:
         path = db_path or DB_NAME
@@ -294,9 +214,10 @@ def _set_stuck_status(db_path: Optional[str], sensor: str, stuck: bool) -> None:
                 "VALUES (?, ?, datetime('now','localtime'))",
                 (sensor, 1 if stuck else 0),
             )
-            conn.commit()
+        return True
     except Exception:
         logger.exception("unable to persist stuck status for %s", sensor)
+        return False
 
 
 def stuck_sensor_check(values: Dict[str, Optional[float]], db_path: Optional[str] = None) -> None:
@@ -310,7 +231,10 @@ def stuck_sensor_check(values: Dict[str, Optional[float]], db_path: Optional[str
     now = _monotonic()
     for sensor in STUCK_SENSORS:
         window = _stuck_windows[sensor]
-        while window and now - window[0][0] > STUCK_WINDOW_S:
+        if window and now - window[-1][0] > STUCK_WINDOW_S:
+            window.clear()
+        # Keep the last reading at or before the cutoff to establish coverage.
+        while len(window) > 1 and now - window[1][0] >= STUCK_WINDOW_S:
             window.popleft()
         value = values.get(sensor)
         if value is not None:
@@ -342,8 +266,7 @@ def stuck_sensor_check(values: Dict[str, Optional[float]], db_path: Optional[str
                 newly_stuck.add(sensor)
 
         stuck = _stuck_in_alert[sensor] or (frozen_now and _peer_active(sensor, now))
-        if stuck != _stuck_persisted[sensor]:
-            _set_stuck_status(db_path, sensor, stuck)
+        if stuck != _stuck_persisted.get(sensor) and _set_stuck_status(db_path, sensor, stuck):
             _stuck_persisted[sensor] = stuck
 
     if messages:
