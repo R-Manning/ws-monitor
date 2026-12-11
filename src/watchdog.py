@@ -5,6 +5,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
+from dataclasses import dataclass
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple, Set, Optional, Deque
@@ -22,7 +23,10 @@ FAIL_THRESHOLD = 12                 # consecutive bad reads before alert
 ALERT_COOLDOWN_SEC = 2.5 * 60        # per-sensor cooldown in sensor_health_check
 REPORT_RECOVERY = True              # send "[RECOVERY]" when sensor becomes OK
 
-ALERT_DELAY_SEC = int(2.5 * 60)     # main watchdog message min spacing
+ALERT_DELAY_SEC = 150                # reminders within the same event
+REARM_READS = 2
+STOVE_ALERTS_PER_RULE = 2
+AMBIENT_ALERTS_PER_GROUP = 6
 
 DB_NAME = str(get_db_path())
 
@@ -79,6 +83,7 @@ class AlertDelivery:
 
     def __init__(self) -> None:
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telegram")
+        self._stove_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telegram-stove")
         self._pending: dict[str, tuple[Future, Optional[Callable[[], None]]]] = {}
 
     def submit(
@@ -94,8 +99,9 @@ class AlertDelivery:
                 on_success()
             return delivered
 
+        worker = self._stove_worker if category == "threshold" else self._worker
         self._pending[category] = (
-            self._worker.submit(deliver), None if record_in_worker else on_success,
+            worker.submit(deliver), None if record_in_worker else on_success,
         )
         return True
 
@@ -112,6 +118,7 @@ class AlertDelivery:
 
     def close(self) -> None:
         self._worker.shutdown(wait=True)
+        self._stove_worker.shutdown(wait=True)
         self.collect()
 
 
@@ -142,42 +149,102 @@ def _fmt(v) -> str:
         return str(v)
 
 
-def _threshold_messages(metrics: Tuple[dict, dict]) -> Dict[str, str]:
-    current, rate = metrics
-    rules = (
-        ("flue_high", current, K_FLUE, ">=", 425, "Flue High Temperature"),
-        ("flue_rising", rate, K_FLUE, ">=", 25, "Flue High Rate of Temperature Increase"),
-        ("stove_high", current, K_STT, ">=", 675, "Stove High Temperature"),
-        ("stove_rising", rate, K_STT, ">=", 25, "Stove High Rate of Temperature Increase"),
-        ("room_low", current, K_ROOM, "<=", 65, "Room Temperature Below Limit"),
-        ("room_high", current, K_ROOM, ">=", 85, "Room Temperature Above Limit"),
-        ("humid_high", current, K_HUM, ">=", 65, "Room High Humidity"),
-        ("humid_low", current, K_HUM, "<=", 20, "Room Low Humidity"),
-    )
+@dataclass(frozen=True)
+class ThresholdRule:
+    name: str
+    metric: str
+    limit: float
+    label: str
+    rate: bool = False
+    low: bool = False
+    probe: Optional[str] = None
 
-    messages = {}
-    for rule, source, key, comparator, threshold, label in rules:
-        value = source.get(key)
-        if value is not None and (
-            (comparator == ">=" and value >= threshold)
-            or (comparator == "<=" and value <= threshold)
-        ):
-            messages[rule] = f"{label}: {_fmt(value)}"
-    return messages
+    def triggered(self, value: float) -> bool:
+        return value <= self.limit if self.low else value >= self.limit
+
+    def message(self, value: float) -> str:
+        return f"{self.label}: {_fmt(value)}"
 
 
-def queue_threshold_observations(conn: sqlite3.Connection) -> Dict[str, str]:
-    """Save due alerts alongside the sample that produced them."""
+FLUE_LIMIT_F = 425
+STOVE_LIMIT_F = 675
+RULES = (
+    ThresholdRule("flue_high", K_FLUE, FLUE_LIMIT_F, "Flue High Temperature"),
+    ThresholdRule("flue_rising", K_FLUE, 25, "Flue High Rate of Temperature Increase", rate=True),
+    ThresholdRule("stove_high", K_STT, STOVE_LIMIT_F, "Stove High Temperature"),
+    ThresholdRule("stove_rising", K_STT, 25, "Stove High Rate of Temperature Increase", rate=True),
+    ThresholdRule("room_low", K_ROOM, 65, "Room Temperature Below Limit", low=True),
+    ThresholdRule("room_high", K_ROOM, 85, "Room Temperature Above Limit"),
+    ThresholdRule("humid_high", K_HUM, 65, "Room High Humidity"),
+    ThresholdRule("humid_low", K_HUM, 20, "Room Low Humidity", low=True),
+    ThresholdRule("flue_suspect", K_FLUE, FLUE_LIMIT_F,
+                  "[ALERT] Flue rejected reading (°F). Possible over-temperature or probe fault", probe="flueF"),
+    ThresholdRule("stove_suspect", K_STT, STOVE_LIMIT_F,
+                  "[ALERT] Stove-top rejected reading (°F). Possible over-temperature or probe fault", probe="sttF"),
+)
+RULES_BY_NAME = {rule.name: rule for rule in RULES}
+
+
+def queue_threshold_observations(
+    conn: sqlite3.Connection, *, suspect_readings: Optional[Dict[str, float]] = None,
+) -> Dict[str, str]:
+    """Save threshold episodes and peak values alongside the sample."""
     snapshot = read_metric_snapshot(conn)
-    messages = _threshold_messages(tuple(snapshot.rows))
-    if messages:
-        last_sent = dict(conn.execute("SELECT rule, sent_at FROM threshold_cooldown"))
-        now = time.time()
-        conn.executemany(
-            "INSERT INTO threshold_pending(rule, message, observed_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(rule) DO NOTHING",
-            ((rule, message, snapshot.sampled_at) for rule, message in messages.items()
-             if rule not in last_sent or not 0 <= now - last_sent[rule] < ALERT_DELAY_SEC),
+    if not snapshot.fresh or snapshot.sampled_at is None:
+        return {}
+    current, rate = snapshot.rows
+    sampled_at = snapshot.sampled_at
+    state = {row[0]: row[1:] for row in conn.execute(
+        "SELECT rule, episode, active, clear_count, sampled_at FROM threshold_state"
+    )}
+    receipts = {row[0]: row[1:] for row in conn.execute(
+        "SELECT rule, episode, sent_at FROM threshold_cooldown"
+    )}
+    prior_pending = set()
+    if len(state) < len(RULES):
+        prior_pending = {row[0] for row in conn.execute("SELECT DISTINCT rule FROM threshold_pending")}
+    now = time.time()
+    messages = {}
+    for rule in RULES:
+        value = (rate if rule.rate else current).get(rule.metric)
+        if rule.probe is not None:
+            suspect = (suspect_readings or {}).get(rule.probe)
+            # A fresh valid reading establishes clearance of the rejected-reading condition.
+            value = suspect if suspect is not None else (0.0 if value is not None else None)
+        active_now = value is not None and rule.triggered(value)
+        if active_now:
+            messages[rule.name] = rule.message(value)
+        episode, active, clear_count, last_sample = state.get(
+            rule.name, (0, rule.name in receipts or rule.name in prior_pending, 0, None)
+        )
+        if sampled_at == last_sample:
+            continue
+        if active_now:
+            active = True
+            clear_count = 0
+            sent_episode, sent_at = receipts.get(rule.name, (-1, 0))
+            if episode != sent_episode or not 0 <= now - sent_at < ALERT_DELAY_SEC:
+                peak = "MIN" if rule.low else "MAX"
+                conn.execute(
+                    f"INSERT INTO threshold_pending(rule, message, observed_at, episode, first_value, peak_value) "
+                    f"VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(rule, episode) DO UPDATE SET "
+                    f"peak_value = {peak}(COALESCE(threshold_pending.peak_value, excluded.peak_value), "
+                    "excluded.peak_value)",
+                    (rule.name, messages[rule.name], sampled_at, episode, value, value),
+                )
+        elif value is not None and active:
+            clear_count += 1
+            if clear_count >= REARM_READS:
+                episode += 1
+                active = False
+                clear_count = 0
+        else:
+            clear_count = 0
+        conn.execute(
+            "INSERT INTO threshold_state(rule, episode, active, clear_count, sampled_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(rule) DO UPDATE SET episode=excluded.episode, "
+            "active=excluded.active, clear_count=excluded.clear_count, sampled_at=excluded.sampled_at",
+            (rule.name, episode, active, clear_count, sampled_at),
         )
     return messages
 
@@ -186,7 +253,7 @@ def watchdog(
     db_path: Optional[str] = None, *, delivery: Optional[AlertDelivery] = None,
     observed_messages: Optional[Dict[str, str]] = None,
 ) -> None:
-    """Send observations saved in the outbox, including across restarts."""
+    """Send saved alert episodes on separate stove and ambient delivery lanes."""
     path = db_path or DB_NAME
     try:
         _ensure_database(path)
@@ -195,34 +262,58 @@ def watchdog(
             if observed_messages is None:
                 conn.execute("BEGIN IMMEDIATE")
                 observed_messages = queue_threshold_observations(conn)
-            pending = conn.execute(
-                "SELECT rule, message, observed_at FROM threshold_pending ORDER BY observed_at, rowid"
+            select_pending = (
+                "SELECT id, rule, message, observed_at, episode, first_value, peak_value "
+                "FROM threshold_pending WHERE rule GLOB ? ORDER BY id LIMIT ?"
+            )
+            stove_pending = [
+                row for rule in RULES if rule.name.startswith(("flue_", "stove_"))
+                for row in conn.execute(select_pending, (rule.name, STOVE_ALERTS_PER_RULE))
+            ]
+            ambient_pending = [
+                row for pattern in ("room_*", "humid_*")
+                for row in conn.execute(select_pending, (pattern, AMBIENT_ALERTS_PER_GROUP))
+            ]
+            unknown = conn.execute(
+                "SELECT id, rule, message, observed_at, episode, first_value, peak_value "
+                "FROM threshold_pending WHERE rule NOT GLOB 'flue_*' AND rule NOT GLOB 'stove_*' "
+                "AND rule NOT GLOB 'room_*' AND rule NOT GLOB 'humid_*' ORDER BY id LIMIT ?",
+                (AMBIENT_ALERTS_PER_GROUP,),
             ).fetchall()
-        if not pending:
-            return
 
-        def record_threshold_delivery() -> None:
-            sent_at = time.time()
-            with connect(path) as conn:
-                conn.executemany(
-                    "INSERT INTO threshold_cooldown(rule, sent_at) VALUES (?, ?) "
-                    "ON CONFLICT(rule) DO UPDATE SET sent_at=excluded.sent_at",
-                    ((rule, sent_at) for rule, _, _ in pending),
-                )
-                conn.executemany("DELETE FROM threshold_pending WHERE rule = ?",
-                                 ((rule,) for rule, _, _ in pending))
-                conn.execute("UPDATE watchDog SET emailtimelastsent = datetime('now','localtime')")
+        def deliver_batch(category: str, pending: list) -> None:
+            if not pending:
+                return
 
-        lines = []
-        for rule, message, observed_at in pending:
-            if observed_messages.get(rule) != message or now - observed_at >= 10:
-                observed = datetime.fromtimestamp(observed_at).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-                message = f"{message} (observed {observed})"
-            lines.append(message)
-        _deliver(
-            delivery, "threshold", "\n".join(lines), record_threshold_delivery, path,
-            record_in_worker=True,
-        )
+            def record_threshold_delivery() -> None:
+                sent_at = time.time()
+                with connect(path) as conn:
+                    conn.executemany(
+                        "INSERT INTO threshold_cooldown(rule, sent_at, episode) VALUES (?, ?, ?) "
+                        "ON CONFLICT(rule) DO UPDATE SET sent_at=excluded.sent_at, episode=excluded.episode "
+                        "WHERE excluded.episode >= threshold_cooldown.episode",
+                        ((rule, sent_at, episode) for _, rule, _, _, episode, _, _ in pending),
+                    )
+                    conn.executemany("DELETE FROM threshold_pending WHERE id = ?",
+                                     ((row[0],) for row in pending))
+                    conn.execute("UPDATE watchDog SET emailtimelastsent = datetime('now','localtime')")
+
+            lines = []
+            for _, rule, message, observed_at, _, first, peak in sorted(pending):
+                details = []
+                has_new_peak = first is not None and peak is not None and peak != first
+                if observed_messages.get(rule) != message or now - observed_at >= 10 or has_new_peak:
+                    observed = datetime.fromtimestamp(observed_at).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+                    details.append(f"observed {observed}")
+                if has_new_peak:
+                    lowest = RULES_BY_NAME.get(rule) and RULES_BY_NAME[rule].low
+                    details.append(f"{'lowest' if lowest else 'peak'} {_fmt(peak)}")
+                lines.append(f"{message} ({'; '.join(details)})" if details else message)
+            _deliver(delivery, category, "\n".join(lines), record_threshold_delivery, path,
+                     record_in_worker=True)
+
+        deliver_batch("threshold", stove_pending)
+        deliver_batch("ambient threshold", ambient_pending + unknown)
     except Exception:
         logger.exception("unable to evaluate or record threshold alert")
 

@@ -50,7 +50,7 @@ def main() -> None:
         ).replace(
             "Environment=PYTHONPATH=/opt/ws-monitor/src", f"Environment={systemd_value('PYTHONPATH=' + str(root / 'src'))}"
         )
-        for script in ("rpiacqscript.py", "dashwebapp.py", "collector_health.py"):
+        for script in ("rpiacqscript.py", "dashwebapp.py", "collector_health.py", "external_heartbeat.py"):
             source = source.replace(
                 f"ExecStart=/opt/ws-monitor/.venv/bin/python /opt/ws-monitor/src/{script}",
                 f"ExecStart={systemd_value(interpreter)} {systemd_value(root / 'src' / script).replace('$', '$$')}",

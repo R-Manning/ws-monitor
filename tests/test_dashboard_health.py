@@ -37,7 +37,7 @@ def test_dashboard_marks_stale_values_and_recovers_on_the_next_sample(dashboard)
         assert rows[0]["STT (F)"] == "Unavailable"
         assert "Last sample 2020-01-01" in warning.children
         with connect(dashboard.DB_PATH) as conn:
-            insert_sample(conn, {"sttF": 500})
+            insert_sample(conn, {"flueF": 300, "sttF": 500})
         assert client.get("/_readyz").status_code == 200
         rows, status = dashboard.refresh_metrics(1, None)
         assert rows[0]["STT (F)"] == 500.0
@@ -104,7 +104,24 @@ def test_dashboard_separates_telegram_test_and_automatic_history(dashboard):
         conn.execute("INSERT INTO telegram_delivery VALUES ('sensor health', 100)")
     with patch.object(dashboard, "send_message", return_value=True):
         dashboard.send_test_alert(1)
-    automatic, _, test = dashboard.last_telegram_sent(1).children
+    automatic, _, test, _, pending = dashboard.last_telegram_sent(1).children
     assert "(sensor health)" in automatic
     assert test.startswith("Last test Telegram:")
     assert "never" not in test
+    assert "none" in pending
+
+
+
+def test_fresh_rows_with_missing_probes_report_degraded_status_and_pending_alert(dashboard):
+    with connect(dashboard.DB_PATH) as conn:
+        insert_sample(conn, {"tempF": 70, "humid": 42})
+        conn.execute("INSERT INTO threshold_pending(rule, message, observed_at) VALUES ('flue_high', 'Flue', 100)")
+    with dashboard.server.test_client() as client:
+        response = client.get("/_readyz")
+    assert response.status_code == 200
+    assert response.json["status"] == "fresh"
+    assert response.json["probe_status"] == "degraded"
+    assert response.json["probes"] == {"flue": "unavailable", "stove_top": "unavailable"}
+    _, warning = dashboard.refresh_metrics(1, None)
+    assert "probe readings unavailable" in warning.children
+    assert "Pending stove alerts: 1 (oldest" in dashboard.last_telegram_sent(1).children[-1]

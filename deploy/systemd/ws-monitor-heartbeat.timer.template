@@ -1,0 +1,10 @@
+[Unit]
+Description=Send a heartbeat for the wood stove monitor every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -79,7 +79,9 @@ def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose
             insert_sample(conn, values, commit=False)
             conn.execute("SAVEPOINT threshold_observations")
             try:
-                observed_messages = queue_threshold_observations(conn)
+                suspect = getattr(reader, "extreme_readings", {})
+                observed_messages = (queue_threshold_observations(conn, suspect_readings=suspect)
+                                     if suspect else queue_threshold_observations(conn))
             except Exception:
                 conn.execute("ROLLBACK TO threshold_observations")
                 logger.exception("unable to queue threshold observations")

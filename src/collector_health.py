@@ -52,11 +52,7 @@ def save_state(path: Path, state: AlertState) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def check(
-    db_path: Path, state_path: Path, default_period: float = 5.0, *, now: Optional[float] = None
-) -> None:
-    previous = load_state(state_path)
-    now = time.time() if now is None else now
+def read_collector_health(db_path: Path, default_period: float, now: float) -> tuple[Optional[float], float, str]:
     period = default_period
     latest = None
     try:
@@ -68,6 +64,16 @@ def check(
     except sqlite3.Error as exc:
         logger.warning("Unable to read collector database (%s)", type(exc).__name__)
         reason = "the sample database is unavailable"
+
+    return latest, period, reason
+
+
+def check(
+    db_path: Path, state_path: Path, default_period: float = 5.0, *, now: Optional[float] = None
+) -> None:
+    previous = load_state(state_path)
+    now = time.time() if now is None else now
+    latest, period, reason = read_collector_health(db_path, default_period, now)
 
     age = now - latest if latest is not None else None
     limit = stale_after(period)

@@ -30,6 +30,23 @@ class _FakeClock:
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_alert_migration_keeps_queued_alerts_and_cooldown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with connect(Path(directory) / "samples.db") as conn:
+                conn.executescript("""
+                    CREATE TABLE threshold_pending(rule TEXT PRIMARY KEY, message TEXT, observed_at REAL);
+                    INSERT INTO threshold_pending VALUES ('stove_high', 'Stove High Temperature: 700', 100);
+                    CREATE TABLE threshold_cooldown(rule TEXT PRIMARY KEY, sent_at REAL);
+                    INSERT INTO threshold_cooldown VALUES ('flue_high', 99);
+                """)
+                initialize(conn)
+                initialize(conn)
+                self.assertEqual(conn.execute(
+                    "SELECT rule, message, observed_at, episode, first_value, peak_value FROM threshold_pending"
+                ).fetchall(), [("stove_high", "Stove High Temperature: 700", 100, 0, 700, 700)])
+                self.assertEqual(conn.execute("SELECT * FROM threshold_cooldown").fetchall(),
+                                 [("flue_high", 99, 0)])
+
     def test_sample_keeps_missing_values_as_null(self):
         with tempfile.TemporaryDirectory() as directory:
             conn = connect(Path(directory) / "samples.db")
@@ -249,6 +266,7 @@ class SensorTests(unittest.TestCase):
 
         self.assertIsNone(out["sttC"], "saturated stt read must be rejected")
         self.assertEqual(out["flueC"], 300.0)
+        self.assertEqual(reader.extreme_readings, {"sttF": 1040.0})
         self.assertEqual(stt.writes[-1], (0x00, 0x12), "fault must be re-armed after reject")
         self.assertEqual(flue.writes, [])
 
@@ -270,6 +288,7 @@ class SensorTests(unittest.TestCase):
             out = reader.read()
         self.assertIsNone(out["flueC"], "over-ceiling flue read must be rejected")
         self.assertEqual(out["sttC"], 300.0)
+        self.assertEqual(reader.extreme_readings, {"flueF": 932.0})
         self.assertEqual(stt.writes[-1], (0x00, 0x12), "only the rejected channel re-arms")
 
     def test_conversion_handles_partial_reading(self):
