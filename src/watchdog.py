@@ -1,5 +1,6 @@
 import logging
 import os
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -10,7 +11,7 @@ from typing import Callable, Dict, List, Tuple, Set, Optional, Deque
 
 from telegramalert import record_telegram_delivery, send_message
 
-from metrics import get_metric_snapshot
+from metrics import read_metric_snapshot
 from database import connect, initialize
 from paths import get_db_path
 
@@ -78,12 +79,24 @@ class AlertDelivery:
 
     def __init__(self) -> None:
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telegram")
-        self._pending: dict[str, tuple[Future, Callable[[], None]]] = {}
+        self._pending: dict[str, tuple[Future, Optional[Callable[[], None]]]] = {}
 
-    def submit(self, category: str, message: str, on_success: Callable[[], None]) -> bool:
+    def submit(
+        self, category: str, message: str, on_success: Callable[[], None],
+        *, record_in_worker: bool = False,
+    ) -> bool:
         if category in self._pending:
             return False
-        self._pending[category] = (self._worker.submit(send_message, message), on_success)
+
+        def deliver() -> bool:
+            delivered = send_message(message)
+            if delivered and record_in_worker:
+                on_success()
+            return delivered
+
+        self._pending[category] = (
+            self._worker.submit(deliver), None if record_in_worker else on_success,
+        )
         return True
 
     def collect(self) -> None:
@@ -92,7 +105,7 @@ class AlertDelivery:
             if future.done():
                 del self._pending[category]
                 try:
-                    if future.result():
+                    if future.result() and on_success is not None:
                         on_success()
                 except Exception:
                     logger.exception("unable to send or record %s alert", category)
@@ -104,15 +117,15 @@ class AlertDelivery:
 
 def _deliver(
     delivery: Optional[AlertDelivery], category: str, message: str,
-    on_success: Callable[[], None], db_path: Optional[str],
+    on_success: Callable[[], None], db_path: Optional[str], *, record_in_worker: bool = False,
 ) -> bool:
     def record() -> None:
+        on_success()
         if db_path is not None:
             record_telegram_delivery(db_path, category)
-        on_success()
 
     if delivery is not None:
-        return delivery.submit(category, message, record)
+        return delivery.submit(category, message, record, record_in_worker=record_in_worker)
     if send_message(message):
         record()
     return True
@@ -153,23 +166,35 @@ def _threshold_messages(metrics: Tuple[dict, dict]) -> Dict[str, str]:
     return messages
 
 
-def watchdog(db_path: Optional[str] = None, *, delivery: Optional[AlertDelivery] = None) -> None:
-    """Keep one unsent observation per rule, including across collector restarts."""
+def queue_threshold_observations(conn: sqlite3.Connection) -> Dict[str, str]:
+    """Save due alerts alongside the sample that produced them."""
+    snapshot = read_metric_snapshot(conn)
+    messages = _threshold_messages(tuple(snapshot.rows))
+    if messages:
+        last_sent = dict(conn.execute("SELECT rule, sent_at FROM threshold_cooldown"))
+        now = time.time()
+        conn.executemany(
+            "INSERT INTO threshold_pending(rule, message, observed_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(rule) DO NOTHING",
+            ((rule, message, snapshot.sampled_at) for rule, message in messages.items()
+             if rule not in last_sent or not 0 <= now - last_sent[rule] < ALERT_DELAY_SEC),
+        )
+    return messages
+
+
+def watchdog(
+    db_path: Optional[str] = None, *, delivery: Optional[AlertDelivery] = None,
+    observed_messages: Optional[Dict[str, str]] = None,
+) -> None:
+    """Send observations saved in the outbox, including across restarts."""
     path = db_path or DB_NAME
     try:
         _ensure_database(path)
-        snapshot = get_metric_snapshot(path, ensure_schema=False)
-        messages = _threshold_messages(tuple(snapshot.rows))
         now = time.time()
         with connect(path) as conn:
-            if messages:
-                last_sent = dict(conn.execute("SELECT rule, sent_at FROM threshold_cooldown"))
-                conn.executemany(
-                    "INSERT INTO threshold_pending(rule, message, observed_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(rule) DO NOTHING",
-                    ((rule, message, snapshot.sampled_at) for rule, message in messages.items()
-                     if rule not in last_sent or not 0 <= now - last_sent[rule] < ALERT_DELAY_SEC),
-                )
+            if observed_messages is None:
+                conn.execute("BEGIN IMMEDIATE")
+                observed_messages = queue_threshold_observations(conn)
             pending = conn.execute(
                 "SELECT rule, message, observed_at FROM threshold_pending ORDER BY observed_at, rowid"
             ).fetchall()
@@ -190,11 +215,14 @@ def watchdog(db_path: Optional[str] = None, *, delivery: Optional[AlertDelivery]
 
         lines = []
         for rule, message, observed_at in pending:
-            if messages.get(rule) != message or now - observed_at >= 10:
+            if observed_messages.get(rule) != message or now - observed_at >= 10:
                 observed = datetime.fromtimestamp(observed_at).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
                 message = f"{message} (observed {observed})"
             lines.append(message)
-        _deliver(delivery, "threshold", "\n".join(lines), record_threshold_delivery, path)
+        _deliver(
+            delivery, "threshold", "\n".join(lines), record_threshold_delivery, path,
+            record_in_worker=True,
+        )
     except Exception:
         logger.exception("unable to evaluate or record threshold alert")
 

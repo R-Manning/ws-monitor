@@ -174,8 +174,8 @@ whichever is longer. Update the collector service file to enable this behavior.
 The collector evaluates alerts after each committed sample. Each temperature,
 rate, and humidity rule has its own 150-second cooldown after a successful send.
 Telegram requests run in a separate thread so a slow request cannot delay sampling.
-SQLite retains one unsent observation per threshold rule across retries and
-collector restarts. A delayed message includes the time it was observed.
+SQLite saves one unsent observation per threshold rule in the same transaction
+as its sample, so both survive retries and collector restarts. A delayed message includes the time it was observed.
 The dashboard shows automatic and test deliveries separately, based on Telegram's
 API acknowledgment. If the database is unavailable during an outage, the
 health check can still send the outage message, though its delivery timestamp

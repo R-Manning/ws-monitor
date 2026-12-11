@@ -39,23 +39,31 @@ def get_metric_snapshot(
 ) -> MetricSnapshot:
     """Return dashboard metrics without importing Dash or pandas."""
     with connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
         if ensure_schema:
             initialize(conn)
         conn.execute("BEGIN")
-        sample_period, _ = settings(conn)
-        rate_window = rate_window_seconds(conn)
-        current_epoch = time.time() if now is None else now.timestamp()
-        latest = latest_sample_epoch(conn, now=current_epoch)
-        age_seconds = current_epoch - latest if latest is not None else None
-        fresh = age_seconds is not None and 0 <= age_seconds <= stale_after(sample_period)
-        rows = []
-        if fresh:
-            rows = conn.execute(
-                "SELECT sampled_at, flueF, sttF, tempF, humid FROM stove_room "
-                "WHERE sampled_at BETWEEN ? AND ? ORDER BY sampled_at DESC, rowid DESC",
-                (latest - rate_window, latest),
-            ).fetchall()
+        return read_metric_snapshot(conn, now=now)
+
+
+def read_metric_snapshot(
+    conn: sqlite3.Connection, *, now: Optional[datetime] = None,
+) -> MetricSnapshot:
+    """Read metrics in the caller's transaction, including any pending sample."""
+    sample_period, _ = settings(conn)
+    rate_window = rate_window_seconds(conn)
+    current_epoch = time.time() if now is None else now.timestamp()
+    latest = latest_sample_epoch(conn, now=current_epoch)
+    age_seconds = current_epoch - latest if latest is not None else None
+    fresh = age_seconds is not None and 0 <= age_seconds <= stale_after(sample_period)
+    rows = []
+    if fresh:
+        cursor = conn.execute(
+            "SELECT sampled_at, flueF, sttF, tempF, humid FROM stove_room "
+            "WHERE sampled_at BETWEEN ? AND ? ORDER BY sampled_at DESC, rowid DESC",
+            (latest - rate_window, latest),
+        )
+        cursor.row_factory = sqlite3.Row
+        rows = cursor.fetchall()
 
     current: dict[str, Optional[float]] = {label: None for _, label in METRIC_COLUMNS}
     rates: dict[str, Optional[float]] = {label: None for _, label in METRIC_COLUMNS}

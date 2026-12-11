@@ -159,7 +159,10 @@ def diagnose(conn: sqlite3.Connection) -> dict[str, object]:
     }
 
 
-def insert_sample(conn: sqlite3.Connection, values: Dict[str, Optional[float]], timestamp: Optional[str] = None) -> None:
+def insert_sample(
+    conn: sqlite3.Connection, values: Dict[str, Optional[float]],
+    timestamp: Optional[str] = None, *, commit: bool = True,
+) -> None:
     sampled_at = time.time() if timestamp is None else _sample_epoch(timestamp)
     # An explicit UTC timestamp also works with legacy datetime primary keys.
     timestamp = datetime.fromtimestamp(sampled_at, timezone.utc).isoformat(" ", timespec="microseconds")
@@ -171,7 +174,8 @@ def insert_sample(conn: sqlite3.Connection, values: Dict[str, Optional[float]], 
         (timestamp, sampled_at, *(values.get(column) for column in SAMPLE_COLUMNS),
          *(int(valid[column]) for column in SAMPLE_COLUMNS)),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def delete_older_than(

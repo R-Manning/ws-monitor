@@ -4,6 +4,7 @@ from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import sys
@@ -148,6 +149,58 @@ class RuntimeBehaviorTests(unittest.TestCase):
             with connect(path) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM stove_room").fetchone(), (2,))
                 self.assertEqual(conn.execute("SELECT rule FROM threshold_cooldown").fetchone(), ("flue_high",))
+
+    def test_threshold_event_survives_error_immediately_after_committing_sample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "samples.db"
+            hot = SimpleNamespace(read=lambda: {"flueC": 233})
+            cold = SimpleNamespace(read=lambda: {"flueC": 180})
+            config = Config(path, sensor_mode="simulated")
+            with patch("rpiacqscript.create_reader", return_value=hot), \
+                    patch("rpiacqscript.ServiceWatchdog.sample_committed", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    run(config, once=True)
+            with connect(path) as conn:
+                self.assertEqual(conn.execute("SELECT flueF FROM stove_room").fetchone(), (451.4,))
+                rule, observed_at = conn.execute("SELECT rule, observed_at FROM threshold_pending").fetchone()
+                self.assertEqual(rule, "flue_high")
+                self.assertEqual(observed_at, conn.execute("SELECT sampled_at FROM stove_room").fetchone()[0])
+            with patch("rpiacqscript.create_reader", return_value=cold), \
+                    patch.object(watchdog, "send_message", return_value=True) as send:
+                run(config, once=True)
+            self.assertIn("Flue High Temperature: 451.4 (observed", send.call_args.args[0])
+
+    def test_sample_still_commits_if_threshold_enrollment_fails(self):
+        def fail_mid_enrollment(conn):
+            conn.execute("INSERT INTO threshold_pending VALUES ('flue_high', 'partial alert', 1)")
+            raise RuntimeError("threshold enrollment failed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "samples.db"
+            config = Config(path, sample_interval=2, sensor_mode="simulated")
+            with patch.object(watchdog, "queue_threshold_observations", side_effect=fail_mid_enrollment):
+                self.assertEqual(run(config, once=True), 0)
+            with connect(path) as conn:
+                self.assertEqual(conn.execute("SELECT flueF FROM stove_room").fetchall(), [(212.0,)])
+                self.assertEqual(conn.execute("SELECT rule FROM threshold_pending").fetchall(), [])
+
+    def test_threshold_receipt_is_saved_before_the_next_collector_tick(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "samples.db")
+            with connect(path) as conn:
+                initialize(conn)
+                insert_sample(conn, {"flueF": 451})
+            with patch.object(watchdog, "send_message", return_value=True):
+                delivery = watchdog.AlertDelivery()
+                try:
+                    watchdog.watchdog(path, delivery=delivery)
+                    receipt, _ = delivery._pending["threshold"]
+                    self.assertTrue(receipt.result(timeout=2))
+                    with connect(path) as conn:
+                        self.assertEqual(conn.execute("SELECT rule FROM threshold_cooldown").fetchall(), [("flue_high",)])
+                        self.assertEqual(conn.execute("SELECT rule FROM threshold_pending").fetchall(), [])
+                finally:
+                    delivery.close()
 
     def test_threshold_excursion_is_delivered_after_in_flight_send_and_restart(self):
         started, release = Event(), Event()

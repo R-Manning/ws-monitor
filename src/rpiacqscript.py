@@ -46,7 +46,7 @@ def read_with_retries(reader: Any, retries: int, logger: Any) -> Dict[str, Optio
 def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose: bool = False) -> int:
     # The CLI loads .env before run(), including settings read by the watchdog.
     from telegramalert import telegram_configured
-    from watchdog import AlertDelivery, sensor_health_check, stuck_sensor_check, watchdog
+    from watchdog import AlertDelivery, queue_threshold_observations, sensor_health_check, stuck_sensor_check, watchdog
 
     logger = configure_logging(config.log_level)
     reader = create_reader(config.sensor_mode)
@@ -76,11 +76,20 @@ def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose
         next_tick = time.monotonic()
         while not stopped and (samples is None or count < samples) and not (once and count):
             values = read_with_retries(reader, config.retries, logger)
-            insert_sample(conn, values)
+            insert_sample(conn, values, commit=False)
+            conn.execute("SAVEPOINT threshold_observations")
+            try:
+                observed_messages = queue_threshold_observations(conn)
+            except Exception:
+                conn.execute("ROLLBACK TO threshold_observations")
+                logger.exception("unable to queue threshold observations")
+                observed_messages = {}
+            conn.execute("RELEASE threshold_observations")
+            conn.commit()
             heartbeat.sample_committed()
             delivery.collect()
             try:
-                watchdog(str(config.db_path), delivery=delivery)
+                watchdog(str(config.db_path), delivery=delivery, observed_messages=observed_messages)
             except Exception:
                 logger.exception("threshold alert failed")
             try:

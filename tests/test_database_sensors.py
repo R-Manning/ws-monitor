@@ -9,7 +9,7 @@ import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -387,6 +387,25 @@ class SensorTests(unittest.TestCase):
                 self.assertGreater(
                     list(dht.accesses), acc, "DHT is probed again after cooldown"
                 )
+
+    def test_dht_backoff_starts_when_a_slow_failed_read_returns(self):
+        clock = _FakeClock()
+        modules, _ = self._hardware_modules()
+
+        def slow_failure():
+            clock.t += 40
+            raise RuntimeError("DHT read failed")
+
+        with patch.dict(sys.modules, modules), patch("sensors._moment", clock):
+            reader = HardwareReader()
+            with patch.object(type(reader.dht), "humidity", new_callable=PropertyMock) as humidity:
+                humidity.side_effect = slow_failure
+                self.assertIsNone(reader.read()["humid"])
+                self.assertIsNone(reader.read()["humid"])
+                humidity.assert_called_once()
+                clock.t += 30
+                self.assertIsNone(reader.read()["humid"])
+                self.assertEqual(humidity.call_count, 2)
 
     def test_dht_success_resets_cooldown(self):
         fake = _FakeClock()
