@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -129,6 +130,77 @@ class WebRTCErrorTests(unittest.TestCase):
                 await asyncio.wait_for(relay_task, timeout=2)
                 with self.assertRaises(MediaStreamError):
                     await asyncio.wait_for(packet, timeout=2)
+
+        asyncio.run(check())
+
+    def test_offer_does_not_attach_to_camera_while_it_is_restarting(self):
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever)
+        thread.start()
+        closing = threading.Event()
+        release = asyncio.Event()
+
+        async def close_peer(_peer):
+            closing.set()
+            await release.wait()
+
+        try:
+            with patch.multiple(
+                self.dashboard, CAMERA_ENABLED=True, _webrtc_loop=loop,
+                _active_peer_connections={object()}, _offer_attempts=deque(),
+                _close_peer=close_peer,
+            ), patch.object(self.dashboard, "_release_player"), \
+                    patch.object(self.dashboard, "_init_player_if_missing"), \
+                    patch.object(self.dashboard, "RTCPeerConnection") as peer:
+                restart = asyncio.run_coroutine_threadsafe(self.dashboard._restart_player(), loop)
+                try:
+                    self.assertTrue(closing.wait(2))
+                    response = self.client.post("/webrtc/offer")
+                    self.assertEqual(response.status_code, 503)
+                    self.assertEqual(response.json, {"error": "Camera is reconnecting"})
+                    peer.assert_not_called()
+                finally:
+                    loop.call_soon_threadsafe(release.set)
+                    restart.result(timeout=2)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_sweep_survives_concurrent_peer_cleanup(self):
+        class Peer:
+            connectionState = "new"
+
+        class NextSweep(Exception):
+            pass
+
+        async def check():
+            peers = {Peer(), Peer()}
+            first, second = list(peers)
+            started = {id(peer): -1000 for peer in peers}
+            slept = False
+            closed = []
+
+            async def sleep(_seconds):
+                nonlocal slept
+                if slept:
+                    raise NextSweep
+                slept = True
+
+            async def close_peer(peer):
+                closed.append(peer)
+                peers.clear()
+                # The second connection can still say "new" while its close awaits I/O.
+                started.clear()
+
+            with patch.multiple(
+                self.dashboard, _active_peer_connections=peers,
+                _pc_started=started, _pending_peer_connections={}, _close_peer=close_peer,
+            ), patch.object(self.dashboard.asyncio, "sleep", sleep):
+                with self.assertRaises(NextSweep):
+                    await self.dashboard._sweep_stale_peers()
+            self.assertEqual(closed, [first])
+            self.assertEqual(second.connectionState, "new")
 
         asyncio.run(check())
 

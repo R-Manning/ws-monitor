@@ -184,7 +184,7 @@ class HardwareReader:
             except Exception:
                 result.update(humid=None, tempC=None)
             if result.get("tempC") is None or result.get("humid") is None:
-                self._dht_available_after = now + self._dht_cooldown_s
+                self._dht_available_after = _moment() + self._dht_cooldown_s
             else:
                 self._dht_available_after = 0.0
         self._prepare_stt(_moment())

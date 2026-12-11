@@ -89,6 +89,7 @@ _webrtc_lock = Lock()
 _webrtc_loop = None         # asyncio event loop for aiortc
 _webrtc_thread = None       # daemon thread running the event loop
 _webrtc_supervisors = []
+_camera_restarting = False
 _active_peer_connections = set()
 _pending_peer_connections = {}
 _pc_started: Dict[int, float] = {}       # id(pc) -> creation time, for stale cleanup
@@ -473,13 +474,17 @@ def _start_supervisors():
 
 async def _restart_player():
     """Close existing peers and reopen the camera for reconnecting browsers."""
-    for pc in list(_active_peer_connections):
-        await _close_peer(pc)
-    _release_player()
+    global _camera_restarting
+    _camera_restarting = True
     try:
+        for pc in list(_active_peer_connections):
+            await _close_peer(pc)
+        _release_player()
         _init_player_if_missing()
     except Exception as exc:
         print(f"WEBRTC: player restart failed: {type(exc).__name__}", flush=True)
+    finally:
+        _camera_restarting = False
 
 
 async def _monitor_player_health():
@@ -532,13 +537,14 @@ async def _sweep_stale_peers():
     while True:
         await asyncio.sleep(SWEEP_INTERVAL_S)
         now = time.monotonic()
-        for pc, offered_at in list(_pending_peer_connections.values()):
-            if now - offered_at > PENDING_PEER_TTL_S:
+        for pc_id, (pc, offered_at) in list(_pending_peer_connections.items()):
+            if pc_id in _pending_peer_connections and now - offered_at > PENDING_PEER_TTL_S:
                 await _close_peer(pc)
         for pc in list(_active_peer_connections):
-            if pc.connectionState in ("new", "connecting"):
-                if now - _pc_started[id(pc)] > STUCK_PEER_TTL_S:
-                    await _close_peer(pc)
+            started = _pc_started.get(id(pc))
+            if (started is not None and pc.connectionState in ("new", "connecting")
+                    and now - started > STUCK_PEER_TTL_S):
+                await _close_peer(pc)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -597,8 +603,10 @@ def webrtc_offer():
         return Response("Camera connection failed", status=503, mimetype="text/plain")
 
     async def _handle():
+        if _camera_restarting:
+            return "Camera is reconnecting"
         if len(_active_peer_connections) >= MAX_WEBRTC_PEERS:
-            return None
+            return "Camera viewer limit reached"
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         _active_peer_connections.add(pc)
         _pc_started[id(pc)] = time.monotonic()
@@ -649,8 +657,8 @@ def webrtc_offer():
             mimetype="application/json",
         )
 
-    if result is None:
-        return {"error": "Camera viewer limit reached"}, 503, {"Retry-After": "10"}
+    if isinstance(result, str):
+        return {"error": result}, 503, {"Retry-After": "10"}
 
     return Response(
         json.dumps(result),
