@@ -3,8 +3,9 @@ import os
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Tuple, Set, Optional, Deque
+from typing import Callable, Dict, List, Tuple, Set, Optional, Deque
 
 try:
     from telegramalert import send_message
@@ -44,13 +45,13 @@ K_HUM  = "Humidity (%)"
 
 # === State for sensor_health_check ===
 failure_counts: Dict[str, int] = {'tempF': 0, 'humid': 0, 'flueF': 0, 'sttF': 0}
-last_alert_time: Dict[str, float] = {k: 0.0 for k in failure_counts}
+last_alert_time: Dict[str, float] = {k: float("-inf") for k in failure_counts}
 in_failure_state: Dict[str, bool] = {k: False for k in failure_counts}
 
 # === State for stuck_sensor_check ===
 _stuck_windows: Dict[str, Deque[Tuple[float, Optional[float]]]] = {k: deque() for k in STUCK_SENSORS}
 _stuck_in_alert: Dict[str, bool] = {k: False for k in STUCK_SENSORS}
-_stuck_last_alert_time: Dict[str, float] = {k: 0.0 for k in STUCK_SENSORS}
+_stuck_last_alert_time: Dict[str, float] = {k: float("-inf") for k in STUCK_SENSORS}
 _stuck_persisted: Dict[str, bool] = {}
 _stuck_value: Dict[str, Optional[float]] = {k: None for k in STUCK_SENSORS}
 
@@ -73,6 +74,45 @@ def _ensure_database(path: str) -> None:
         with connect(key) as conn:
             initialize(conn)
         _db_initialized.add(key)
+
+
+class AlertDelivery:
+    """One in-flight Telegram request per alert type, with no sample backlog."""
+
+    def __init__(self) -> None:
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telegram")
+        self._pending: dict[str, tuple[Future, Callable[[], None]]] = {}
+
+    def submit(self, category: str, message: str, on_success: Callable[[], None]) -> bool:
+        if category in self._pending:
+            return False
+        self._pending[category] = (self._worker.submit(send_message, message), on_success)
+        return True
+
+    def collect(self) -> None:
+        """Apply delivery results on the same thread that updates alert state."""
+        for category, (future, on_success) in list(self._pending.items()):
+            if future.done():
+                del self._pending[category]
+                try:
+                    if future.result():
+                        on_success()
+                except Exception:
+                    logger.exception("unable to send or record %s alert", category)
+
+    def close(self) -> None:
+        self._worker.shutdown(wait=True)
+        self.collect()
+
+
+def _deliver(
+    delivery: Optional[AlertDelivery], category: str, message: str, on_success: Callable[[], None]
+) -> bool:
+    if delivery is not None:
+        return delivery.submit(category, message, on_success)
+    if send_message(message):
+        on_success()
+    return True
 
 
 # ---------- Message generation ----------
@@ -110,7 +150,7 @@ def _threshold_messages(metrics: Tuple[dict, dict]) -> Dict[str, str]:
     return messages
 
 
-def watchdog(db_path: Optional[str] = None) -> None:
+def watchdog(db_path: Optional[str] = None, *, delivery: Optional[AlertDelivery] = None) -> None:
     """Send active threshold alerts, with an independent cooldown for each rule."""
     path = db_path or DB_NAME
     try:
@@ -126,7 +166,10 @@ def watchdog(db_path: Optional[str] = None) -> None:
             rule: message for rule, message in messages.items()
             if rule not in last_sent or not 0 <= now - last_sent[rule] < ALERT_DELAY_SEC
         }
-        if due and send_message("\n".join(due.values())):
+        if not due:
+            return
+
+        def record_threshold_delivery() -> None:
             sent_at = time.time()
             with connect(path) as conn:
                 conn.executemany(
@@ -136,50 +179,42 @@ def watchdog(db_path: Optional[str] = None) -> None:
                 )
                 # Keep the legacy dashboard's last-delivery timestamp populated.
                 conn.execute("UPDATE watchDog SET emailtimelastsent = datetime('now','localtime')")
+
+        _deliver(delivery, "threshold", "\n".join(due.values()), record_threshold_delivery)
     except Exception:
         logger.exception("unable to evaluate or record threshold alert")
 
 
-def sensor_health_check(bad_sensors: Set[str]) -> None:
-    """
-    Update per-sensor failure counters and route alerts via Telegram.
-    bad_sensors: a set of keys among {'tempF','humid','flueF','sttF'}
-    """
-    global failure_counts, last_alert_time, in_failure_state
-
+def sensor_health_check(bad_sensors: Set[str], *, delivery: Optional[AlertDelivery] = None) -> None:
+    """Update consecutive failure counts and reconcile them with delivered alerts."""
     now = _monotonic()
     messages: List[str] = []
-    crossed_ids: Set[str] = set()
+    reported: Dict[str, bool] = {}
 
     for sensor in failure_counts:
         if sensor in bad_sensors:
             failure_counts[sensor] += 1
-
-            crossed = (failure_counts[sensor] >= FAIL_THRESHOLD)
-            cooled  = (now - last_alert_time[sensor] >= ALERT_COOLDOWN_SEC)
-
-            if crossed and cooled:
+            if (failure_counts[sensor] >= FAIL_THRESHOLD
+                    and now - last_alert_time[sensor] >= ALERT_COOLDOWN_SEC):
                 messages.append(f"[ALERT] {sensor} failed {FAIL_THRESHOLD} consecutive reads.")
-                crossed_ids.add(sensor)
+                reported[sensor] = True
         else:
-            # Good read this tick
-            if REPORT_RECOVERY and in_failure_state[sensor] and failure_counts[sensor] >= FAIL_THRESHOLD:
-                messages.append(f"[RECOVERY] {sensor} is reading again after {failure_counts[sensor]} consecutive failures.")
             failure_counts[sensor] = 0
-            in_failure_state[sensor] = False
+            if in_failure_state[sensor]:
+                if REPORT_RECOVERY:
+                    messages.append(f"[RECOVERY] {sensor} is reading again.")
+                    reported[sensor] = False
+                else:
+                    in_failure_state[sensor] = False
+
+    def record_sensor_delivery() -> None:
+        for sensor, failed in reported.items():
+            in_failure_state[sensor] = failed
+            if failed:
+                last_alert_time[sensor] = _monotonic()
 
     if messages:
-        logger.info("sensor health alert: %s", messages)
-        try:
-            if send_message("\n".join(messages)):
-                # Delivery-gated state: only enter failure state (and start the
-                # per-sensor cooldown) after Telegram actually accepted the alert;
-                # otherwise retry next tick while the threshold is still crossed.
-                for sensor in crossed_ids:
-                    last_alert_time[sensor] = now
-                    in_failure_state[sensor] = True
-        except Exception:
-            logger.exception("unable to send sensor health alert")
+        _deliver(delivery, "sensor health", "\n".join(messages), record_sensor_delivery)
 
 
 def _sensor_frozen(sensor: str, now: float) -> bool:
@@ -220,7 +255,9 @@ def _set_stuck_status(db_path: Optional[str], sensor: str, stuck: bool) -> bool:
         return False
 
 
-def stuck_sensor_check(values: Dict[str, Optional[float]], db_path: Optional[str] = None) -> None:
+def stuck_sensor_check(
+    values: Dict[str, Optional[float]], db_path: Optional[str] = None, *, delivery: Optional[AlertDelivery] = None
+) -> None:
     """Update per-channel freeze detection and route alerts via Telegram.
 
     A channel is 'stuck' when it reports the exact same value across the full
@@ -241,43 +278,36 @@ def stuck_sensor_check(values: Dict[str, Optional[float]], db_path: Optional[str
             window.append((now, value))
 
     messages: List[str] = []
-    newly_stuck: Set[str] = set()
+    reported: Dict[str, bool] = {}
 
     for sensor in STUCK_SENSORS:
-        flagged = _stuck_in_alert[sensor]
-        frozen_now = _sensor_frozen(sensor, now)
+        value = values.get(sensor)
         ref = _stuck_value[sensor]
+        if ref is not None and value is not None and value != ref:
+            ref = None
+        freezing = _sensor_frozen(sensor, now) and _peer_active(sensor, now)
+        if ref is None and freezing:
+            ref = _stuck_windows[sensor][0][1]
+        _stuck_value[sensor] = ref
 
-        if flagged:
-            # Exit on a real value change only; sampling gaps (None) never
-            # count as movement, so a freeze ends only when the channel moves.
-            if any(value != ref for _, value in _stuck_windows[sensor]):
-                messages.append(f"[RECOVERY] {sensor} is no longer stuck (value changed)")
-                _stuck_in_alert[sensor] = False
-                _stuck_value[sensor] = None
-        elif frozen_now and _peer_active(sensor, now):
-            if now - _stuck_last_alert_time[sensor] >= ALERT_COOLDOWN_SEC:
-                messages.append(
-                    f"[ALERT] {sensor} appears stuck: identical for {int(STUCK_WINDOW_S)}s "
-                    "while another channel is moving"
-                )
-                # Throttle retries to once per cooldown even when delivery fails.
-                _stuck_last_alert_time[sensor] = now
-                newly_stuck.add(sensor)
-
-        stuck = _stuck_in_alert[sensor] or (frozen_now and _peer_active(sensor, now))
+        stuck = ref is not None
         if stuck != _stuck_persisted.get(sensor) and _set_stuck_status(db_path, sensor, stuck):
             _stuck_persisted[sensor] = stuck
 
-    if messages:
-        logger.info("stuck sensor alert: %s", messages)
-        try:
-            # Delivery-gated: only latch the alert state after Telegram accepts
-            # the message; otherwise retry once the cooldown elapses while the
-            # freeze persists.
-            if send_message("\n".join(messages)):
-                for sensor in newly_stuck:
-                    _stuck_value[sensor] = _stuck_windows[sensor][0][1]
-                    _stuck_in_alert[sensor] = True
-        except Exception:
-            logger.exception("unable to send stuck sensor alert")
+        if freezing and not _stuck_in_alert[sensor] and now - _stuck_last_alert_time[sensor] >= ALERT_COOLDOWN_SEC:
+            messages.append(
+                f"[ALERT] {sensor} appears stuck: identical for {int(STUCK_WINDOW_S)}s "
+                "while another channel is moving"
+            )
+            reported[sensor] = True
+        elif not stuck and _stuck_in_alert[sensor]:
+            messages.append(f"[RECOVERY] {sensor} is no longer stuck (value changed)")
+            reported[sensor] = False
+
+    def record_stuck_delivery() -> None:
+        _stuck_in_alert.update(reported)
+
+    if messages and _deliver(delivery, "stuck sensor", "\n".join(messages), record_stuck_delivery):
+        for sensor, stuck in reported.items():
+            if stuck:
+                _stuck_last_alert_time[sensor] = now

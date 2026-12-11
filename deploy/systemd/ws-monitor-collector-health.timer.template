@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Wood Stove Monitor collector data every 15 seconds
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

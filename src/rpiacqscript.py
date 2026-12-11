@@ -1,6 +1,7 @@
 """Standalone, fault-tolerant stove-room collector."""
 
 import argparse
+import math
 import signal
 import time
 from typing import Any, Dict, List, Optional
@@ -14,15 +15,17 @@ def _c_to_f(value: Any, low: float, high: float) -> Optional[float]:
     if not isinstance(value, (int, float)):
         return None
     value = float(value)
-    if value != value or value in (float("inf"), float("-inf")):
+    if not math.isfinite(value):
         return None
     return round(min(high, max(low, value * 1.8 + 32)), 1)
 
 
 def convert_reading(raw: Dict[str, Any]) -> Dict[str, Optional[float]]:
+    humidity = raw.get("humid")
+    valid_humidity = isinstance(humidity, (int, float)) and math.isfinite(humidity)
     return {
         "tempF": _c_to_f(raw.get("tempC"), 10, 125),
-        "humid": round(min(100, max(5, float(raw["humid"]))), 1) if isinstance(raw.get("humid"), (int, float)) else None,
+        "humid": round(min(100, max(5, humidity)), 1) if valid_humidity else None,
         "flueF": _c_to_f(raw.get("flueC"), 0, 1000),
         "sttF": _c_to_f(raw.get("sttC"), 0, 1000),
     }
@@ -36,22 +39,21 @@ def read_with_retries(reader: Any, retries: int, logger: Any) -> Dict[str, Optio
             return convert_reading(last)
         except Exception as exc:
             logger.warning("sensor read failed (attempt %d/%d): %s", attempt + 1, retries + 1, exc)
-            time.sleep(min(0.25 * (2 ** attempt), 2.0))
+            if attempt < retries:
+                time.sleep(min(0.25 * (2 ** attempt), 2.0))
     return convert_reading(last)
 
 
 def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose: bool = False) -> int:
     # The CLI loads .env before run(), including settings read by the watchdog.
-    from watchdog import sensor_health_check, stuck_sensor_check, watchdog
+    from watchdog import AlertDelivery, sensor_health_check, stuck_sensor_check, watchdog
 
     logger = configure_logging(config.log_level)
     reader = create_reader(config.sensor_mode)
     conn = connect(config.db_path)
+    delivery = None
     try:
-        try:
-            initialize(conn)
-        except Exception:
-            logger.exception("schema initialization failed")
+        initialize(conn)
         if diagnose:
             print({"db_path": str(config.db_path), **diagnose_database(conn),
                    "sensor_mode": type(reader).__name__, "sensors": reader.diagnose()})
@@ -68,20 +70,22 @@ def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose
         signal.signal(signal.SIGINT, stop)
         signal.signal(signal.SIGTERM, stop)
         last_retention_cleanup = time.monotonic()
+        delivery = AlertDelivery()
         next_tick = time.monotonic()
         while not stopped and (samples is None or count < samples) and not (once and count):
             values = read_with_retries(reader, config.retries, logger)
             insert_sample(conn, values)
+            delivery.collect()
             try:
-                watchdog(str(config.db_path))
+                watchdog(str(config.db_path), delivery=delivery)
             except Exception:
                 logger.exception("threshold alert failed")
             try:
-                sensor_health_check({name for name, value in values.items() if value is None})
+                sensor_health_check({name for name, value in values.items() if value is None}, delivery=delivery)
             except Exception:
                 logger.exception("sensor health alert failed")
             try:
-                stuck_sensor_check(values, str(config.db_path))
+                stuck_sensor_check(values, str(config.db_path), delivery=delivery)
             except Exception:
                 logger.exception("stuck-sensor check failed")
             logger.info("sample %d: %s", count + 1, values)
@@ -89,12 +93,16 @@ def run(config: Any, samples: Optional[int] = None, once: bool = False, diagnose
             if time.monotonic() - last_retention_cleanup >= 86400.0:
                 delete_older_than(conn, history)
                 last_retention_cleanup = time.monotonic()
-            next_tick += max(2.0, interval)
+            next_tick += interval
+            if next_tick < time.monotonic():
+                next_tick = time.monotonic() + interval
             if not stopped and not once and (samples is None or count < samples):
                 time.sleep(max(0.0, next_tick - time.monotonic()))
         return 0
     finally:
         conn.close()
+        if delivery is not None:
+            delivery.close()
 
 
 def main(argv: Optional[List[str]] = None) -> int:

@@ -3,6 +3,7 @@ import unittest
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import sys
@@ -94,6 +95,59 @@ class RuntimeBehaviorTests(unittest.TestCase):
             watchdog.sensor_health_check({"tempF"})
             self.assertEqual(send.call_count, 2)
             self.assertTrue(watchdog.in_failure_state["tempF"])
+
+    def test_sensor_health_first_alert_can_send_after_boot_and_recovery_retries(self):
+        time = [0.0]
+        with patch.multiple(
+            watchdog,
+            failure_counts={key: 0 for key in watchdog.failure_counts},
+            last_alert_time={key: float("-inf") for key in watchdog.failure_counts},
+            in_failure_state={key: False for key in watchdog.failure_counts},
+        ), patch.object(watchdog, "_monotonic", side_effect=lambda: time[0]), \
+                patch.object(watchdog, "send_message", side_effect=[True, False, True]) as send:
+            for _ in range(watchdog.FAIL_THRESHOLD):
+                watchdog.sensor_health_check({"tempF"})
+                time[0] += 5
+            self.assertLess(time[0], watchdog.ALERT_COOLDOWN_SEC)
+            self.assertTrue(watchdog.in_failure_state["tempF"])
+            watchdog.sensor_health_check(set())
+            self.assertTrue(watchdog.in_failure_state["tempF"])
+            watchdog.sensor_health_check(set())
+            self.assertFalse(watchdog.in_failure_state["tempF"])
+        self.assertEqual([call.args[0].split()[0] for call in send.call_args_list],
+                         ["[ALERT]", "[RECOVERY]", "[RECOVERY]"])
+
+    def test_collector_writes_next_sample_while_telegram_waits(self):
+        started = Event()
+        second_read = Event()
+
+        class Reader:
+            reads = 0
+
+            def read(self):
+                self.reads += 1
+                if self.reads == 2:
+                    second_read.set()
+                return {"tempC": 20, "humid": 45, "flueC": 250, "sttC": 100}
+
+        def blocked_delivery(message):
+            self.assertIn("Flue High", message)
+            started.set()
+            return second_read.wait(2)
+
+        def advance_tick(_seconds):
+            self.assertTrue(started.wait(1))
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "samples.db"
+            with patch("rpiacqscript.create_reader", return_value=Reader()), \
+                    patch("rpiacqscript.time.sleep", side_effect=advance_tick), \
+                    patch.object(watchdog, "send_message", side_effect=blocked_delivery) as send:
+                self.assertEqual(run(Config(path), samples=2), 0)
+                send.assert_called_once()
+            with connect(path) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM stove_room").fetchone(), (2,))
+                self.assertEqual(conn.execute("SELECT rule FROM threshold_cooldown").fetchone(), ("flue_high",))
 
     def test_metrics_preserve_null_values_for_dashboard_consumers(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -221,6 +275,18 @@ class StuckSensorTests(unittest.TestCase):
                 })
             self.assertTrue(watchdog._stuck_in_alert["sttF"])
             self.assertGreaterEqual(send.call_count, 2)
+
+    def test_failed_stuck_recovery_retries_and_dashboard_clears_immediately(self):
+        with patch.object(watchdog, "send_message", side_effect=[True, False, True]) as send:
+            self._stuck_scenario()
+            self._tick({"sttF": 75.5})
+            self.assertTrue(watchdog._stuck_in_alert["sttF"])
+            with connect(self._db) as conn:
+                self.assertEqual(conn.execute("SELECT stuck FROM sensor_status WHERE sensor='sttF'").fetchone(), (0,))
+            self._tick({"sttF": 75.5})
+            self.assertFalse(watchdog._stuck_in_alert["sttF"])
+        self.assertEqual([call.args[0].split()[0] for call in send.call_args_list],
+                         ["[ALERT]", "[RECOVERY]", "[RECOVERY]"])
 
     def test_none_reads_never_count_as_value_change(self):
         with patch.object(watchdog, "send_message", return_value=True) as send:

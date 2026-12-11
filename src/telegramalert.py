@@ -28,6 +28,9 @@ def send_message(message: str, verification: bool = True) -> bool:
             timeout=float(os.getenv("TELEGRAM_REQUEST_TIMEOUT_SECONDS", "10")),
         )
         resp.raise_for_status()
+        if resp.json().get("ok") is not True:
+            logger.warning("Telegram did not acknowledge delivery")
+            return False
         return True
     except requests.HTTPError as exc:
         if exc.response is not None:
