@@ -8,28 +8,30 @@ import math
 import json
 import asyncio
 import uuid
+from collections import deque
 from contextlib import closing
 from datetime import datetime, timezone
 from typing import Tuple, List, Dict, Any, Optional
 
 from dotenv import load_dotenv
-from pathlib import Path
+from paths import get_db_path, project_root
 
-env_path = Path(__file__).resolve().parents[1] / ".env"
+env_path = project_root() / ".env"
 if env_path.exists():
     load_dotenv(env_path)
 
 import signal, sys
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 import dash_mantine_components as dmc
 from dash import Dash, dash_table, dcc, html, Input, Output
 from dash.dependencies import ClientsideFunction
 from flask import Response, request
-from paths import get_db_path
-from database import connect, initialize
+from werkzeug.exceptions import RequestEntityTooLarge
+from database import connect, initialize, rate_window_seconds, settings
 from metrics import MetricSnapshot, get_metric_snapshot
-from telegramalert import send_message
+from telegramalert import record_telegram_delivery, send_message
 from threading import Lock
 
 from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCRtpSender, RTCSessionDescription
@@ -49,8 +51,7 @@ with connect(DB_PATH) as _conn:
     initialize(_conn)
 
 DATA_TABLE = "stove_room"
-SETTINGS_TABLE = "settings"
-MAX_POINTS = 5000
+MAX_POINTS = 2000
 GRAPH_INTERVAL_S = 15
 
 # Column order we expect from stove_room for plotting/metrics
@@ -62,6 +63,15 @@ RTSP_URL = os.getenv("WYZE_RTSP_URL")
 CAMERA_ENABLED = os.getenv("WSM_CAMERA_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 CAMERA_ENABLED = CAMERA_ENABLED and bool(RTSP_URL)
 DASHBOARD_BIND = os.getenv("WSM_DASHBOARD_BIND", "0.0.0.0")
+DASHBOARD_PORT = int(os.getenv("WSM_DASHBOARD_PORT", "8050"))
+if not 1 <= DASHBOARD_PORT <= 65535:
+    raise ValueError("WSM_DASHBOARD_PORT must be between 1 and 65535")
+MAX_WEBRTC_PEERS = max(1, int(os.getenv("WSM_WEBRTC_MAX_PEERS", "4")))
+OFFER_WINDOW_S = 30
+OFFER_LIMIT_PER_IP = 6
+OFFER_LIMIT_TOTAL = 32
+_offer_attempts = deque()
+_offer_limit_lock = Lock()
 DASHBOARD_USERNAME = os.getenv("WSM_DASHBOARD_USERNAME", "stove")
 DASHBOARD_PASSWORD = os.getenv("WSM_DASHBOARD_PASSWORD", "")
 _test_alert_lock = Lock()
@@ -114,12 +124,8 @@ def get_settings_cached() -> Tuple[float, int]:
 
 def _get_settings_raw() -> Tuple[float, int]:
     with connect(DB_PATH) as conn:
-        row = conn.execute(f"SELECT * FROM {SETTINGS_TABLE} LIMIT 1;").fetchone()
-    if row is None:
-        return 5, 60
-    sample_period_s = float(row[0])
-    rate_window_s = int(row[3]) if len(row) >= 4 else 60
-    return sample_period_s, rate_window_s
+        sample_period, _ = settings(conn)
+        return max(1.0, sample_period), rate_window_seconds(conn)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -140,7 +146,7 @@ def get_downsampled(timeframe_minutes: int) -> List[Dict[str, Any]]:
     window_s = max(60, int(timeframe_minutes) * 60)
     sample_period_s, _ = get_settings_cached()
     sample_period_s = max(1, math.ceil(sample_period_s))
-    bucket_s = max(sample_period_s, math.ceil(window_s / MAX_POINTS))
+    bucket_s = max(sample_period_s, math.ceil(window_s / (MAX_POINTS - 1)))
 
     sql = f"""
     WITH bucketed AS (
@@ -223,43 +229,40 @@ def _build_figure(timeframe_minutes: int, compact: bool) -> go.Figure:
     local_times = [
         timestamp.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") for timestamp in datetimes
     ]
-    fig = go.Figure()
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.10,
+        specs=[[{}], [{"secondary_y": True}]],
+    )
 
-    # Main lines only (4 traces instead of 12 — no min/max bands)
     for var in _SERIES:
+        ambient = var in {"tempF", "humid"}
+        unit = "% RH" if var == "humid" else "°F"
         fig.add_trace(go.Scatter(
             x=datetimes, y=[r[var] for r in rows],
             customdata=local_times,
-            hovertemplate="%{y} (%{customdata})",
+            hovertemplate=f"%{{y}} {unit} (%{{customdata}})",
             mode="lines",
-            name=_DISPLAY_NAMES.get(var, var),
+            name=_DISPLAY_NAMES[var],
             line=dict(color=_COLOR_MAP[var], width=2),
-        ))
+        ), row=2 if ambient else 1, col=1, secondary_y=(var == "humid"))
 
     fig.update_layout(
         template="plotly_dark",
         hovermode="x unified",
         hoverlabel=dict(font_size=10),
         uirevision="fixed",
-        margin=dict(l=8, r=8, t=8, b=8) if compact else dict(l=40, r=20, t=30, b=40),
-        legend=dict(
-            orientation="h",
-            x=0.5, xanchor="center",
-            y=-0.1 if compact else -0.25,
-        )
+        margin=dict(l=34, r=34, t=10, b=40) if compact else dict(l=52, r=50, t=16, b=48),
+        legend=dict(orientation="h", x=0.5, xanchor="center", y=1.02, yanchor="bottom"),
     )
-
+    fig.update_yaxes(title_text="Stove °F" if not compact else "°F", row=1, col=1)
+    fig.update_yaxes(title_text="Room °F" if not compact else "°F", row=2, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="Humidity %" if not compact else "%", row=2, col=1,
+                     secondary_y=True, showgrid=False)
     if compact:
-        fig.update_xaxes(title=None, tickfont=dict(size=10), nticks=4,
-                         tickformat="%H:%M UTC", automargin=True)
-        fig.update_yaxes(title=None, tickfont=dict(size=10), automargin=True)
+        fig.update_xaxes(tickfont=dict(size=10), nticks=4, tickformat="%H:%M UTC", automargin=True)
+        fig.update_yaxes(tickfont=dict(size=10), nticks=4, automargin=True)
     else:
-        fig.update_layout(
-            title={"text": "Stove Room", "x": 0.5},
-            xaxis_title="Date and time (UTC)",
-            yaxis_title="Temperature (F) / Humidity (%)",
-            legend_title_text=""
-        )
+        fig.update_xaxes(title_text="Date and time (UTC)", row=2, col=1)
 
     return fig
 
@@ -267,8 +270,6 @@ def _build_figure(timeframe_minutes: int, compact: bool) -> go.Figure:
 _STUCK_SENSOR_MAP = {
     "Flue (F)": "flueF",
     "STT (F)": "sttF",
-    "Room (F)": "tempF",
-    "Humidity (%)": "humid",
 }
 
 
@@ -566,11 +567,28 @@ def protect_dashboard():
                     headers={"WWW-Authenticate": 'Basic realm="Wood Stove Monitor", charset="UTF-8"'})
 
 
-@server.route("/webrtc/offer", methods=["GET"])
+def _take_offer_slot(address: str) -> bool:
+    now = time.monotonic()
+    with _offer_limit_lock:
+        while _offer_attempts and now - _offer_attempts[0][0] >= OFFER_WINDOW_S:
+            _offer_attempts.popleft()
+        if (len(_offer_attempts) >= OFFER_LIMIT_TOTAL
+                or sum(peer == address for _, peer in _offer_attempts) >= OFFER_LIMIT_PER_IP):
+            return False
+        _offer_attempts.append((now, address))
+        return True
+
+
+@server.route("/webrtc/offer", methods=["POST", "GET"])
 def webrtc_offer():
-    """Server-initiated: create a PC with a video track, return an SDP offer."""
+    """Create a PC with a video track and return an SDP offer."""
+    if request.method != "POST":
+        # Dash's catch-all otherwise serves HTML to old GET callers.
+        return {"error": "Use POST to request a WebRTC offer"}, 405, {"Allow": "POST"}
     if not CAMERA_ENABLED:
         return Response("Camera unavailable", status=503, mimetype="text/plain")
+    if not _take_offer_slot(request.remote_addr or ""):
+        return {"error": "Too many camera offers"}, 429, {"Retry-After": str(OFFER_WINDOW_S)}
 
     try:
         _ensure_webrtc_running()
@@ -579,6 +597,8 @@ def webrtc_offer():
         return Response("Camera connection failed", status=503, mimetype="text/plain")
 
     async def _handle():
+        if len(_active_peer_connections) >= MAX_WEBRTC_PEERS:
+            return None
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         _active_peer_connections.add(pc)
         _pc_started[id(pc)] = time.monotonic()
@@ -629,6 +649,9 @@ def webrtc_offer():
             mimetype="application/json",
         )
 
+    if result is None:
+        return {"error": "Camera viewer limit reached"}, 503, {"Retry-After": "10"}
+
     return Response(
         json.dumps(result),
         mimetype="application/json",
@@ -639,12 +662,17 @@ def webrtc_offer():
 @server.route("/webrtc/answer", methods=["POST"])
 def webrtc_answer():
     """Receive the browser's SDP answer to complete signaling."""
-    params = request.json
+    request.max_content_length = 65536
+    try:
+        params = request.get_json(silent=True)
+    except RequestEntityTooLarge:
+        return {"error": "WebRTC answer is too large"}, 413
     if (
         not isinstance(params, dict)
         or params.get("type") != "answer"
         or not isinstance(params.get("sdp"), str)
         or not isinstance(params.get("pc_id"), str)
+        or not params["sdp"].strip()
     ):
         return Response(
             json.dumps({"error": "Invalid WebRTC answer"}),
@@ -749,6 +777,9 @@ app.layout = dmc.MantineProvider(
                                 ),
                                 dash_table.DataTable(
                                     id="metrics",
+                                    tooltip_header={
+                                        "Flue (F)": "Telegram high alert at 425°F. Red at 450°F.",
+                                    },
                                     data=update_metrics(),
                                     page_size=6,
 
@@ -1031,6 +1062,7 @@ app.layout = dmc.MantineProvider(
                                     style={
                                         "position": "relative",
                                         "width": "100%",
+                                        "minHeight": "350px",
                                         "aspectRatio": "16/9",
                                         "boxSizing": "border-box",
                                         "border": "1px solid white",
@@ -1121,7 +1153,7 @@ app.layout = dmc.MantineProvider(
                                     },
                                 ),
                                 html.Div(
-                                    "Last Telegram sent: never",
+                                    "Last automatic Telegram: never",
                                     id="last-tg-readout",
                                     style={"color": "white", "fontSize": "12px", "textAlign": "center", "marginTop": "2px"},
                                 ),
@@ -1155,7 +1187,7 @@ app.layout = dmc.MantineProvider(
 
 def main():
     try:
-        app.run(host=DASHBOARD_BIND, port=8050, debug=False)
+        app.run(host=DASHBOARD_BIND, port=DASHBOARD_PORT, debug=False)
     finally:
         # Ensure clean shutdown
         _teardown_webrtc()
@@ -1278,6 +1310,7 @@ def send_test_alert(_n_clicks) -> html.Span:
     finally:
         _test_alert_lock.release()
     if ok:
+        record_telegram_delivery(DB_PATH, "test")
         return html.Span(
             f"Sent at {ts} — check your Telegram",
             style={"color": "lime", "fontSize": "12px"},
@@ -1290,17 +1323,31 @@ def send_test_alert(_n_clicks) -> html.Span:
 
 @app.callback(Output("last-tg-readout", "children"), Input("interval-component", "n_intervals"))
 def last_telegram_sent(_n) -> html.Span:
-    """Show when the Telegram channel last sent a real message."""
-    value = None
+    """Show Telegram acceptance for automatic and test messages."""
+    def format_time(epoch: float) -> str:
+        return datetime.fromtimestamp(epoch).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    automatic = "never"
+    test = "never"
     try:
         with connect(DB_PATH) as conn:
-            row = conn.execute("SELECT emailtimelastsent FROM watchDog LIMIT 1").fetchone()
+            row = conn.execute(
+                "SELECT category, sent_at FROM telegram_delivery WHERE category <> 'test' "
+                "ORDER BY sent_at DESC LIMIT 1"
+            ).fetchone()
             if row:
-                value = row[0]
-    except Exception:
-        pass
-    text = f"Last Telegram sent: {value}" if value else "Last Telegram sent: never"
-    return html.Span(text, style={"color": "white", "fontSize": "12px"})
+                automatic = f"{format_time(row[1])} ({row[0]})"
+            else:
+                legacy = conn.execute("SELECT emailtimelastsent FROM watchDog LIMIT 1").fetchone()
+                if legacy and legacy[0]:
+                    automatic = f"{legacy[0]} (threshold)"
+            last_test = conn.execute("SELECT sent_at FROM telegram_delivery WHERE category = 'test'").fetchone()
+            if last_test:
+                test = format_time(last_test[0])
+    except sqlite3.Error:
+        return html.Span("Telegram delivery history unavailable")
+    return html.Span([f"Last automatic Telegram: {automatic}", html.Br(),
+                      f"Last test Telegram: {test}"])
 
 
 def _shutdown(*_args):

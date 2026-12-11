@@ -64,9 +64,14 @@ function setup({ pauseOffer = false, gathering = "gathering", play, legacy = fal
   }
 
   const response = body => Promise.resolve({ ok: true, json: async () => body });
+  const document = Object.assign(new EventTarget(), {
+    readyState: "complete", getElementById: id => elements[id],
+    documentElement: { clientWidth: 0 },
+  });
+  const window = Object.assign(new EventTarget(), { innerWidth: 400 });
   runInNewContext(source, {
-    window: {},
-    document: { readyState: "complete", getElementById: id => elements[id] },
+    window,
+    document,
     RTCPeerConnection: Peer,
     AbortController,
     setTimeout(callback, ms) {
@@ -76,6 +81,7 @@ function setup({ pauseOffer = false, gathering = "gathering", play, legacy = fal
     clearTimeout(id) { timers.delete(id); },
     fetch(url, options) {
       if (url === "/webrtc/offer") {
+        assert.equal(options.method, "POST");
         const pc_id = "offer-" + (offers.length + 1);
         return new Promise(resolve => {
           const finish = () => resolve(response({ type: "offer", pc_id }));
@@ -96,7 +102,7 @@ function setup({ pauseOffer = false, gathering = "gathering", play, legacy = fal
     entry[1].callback();
   }
 
-  return { peers, answerPosts, offers, expire, button, status, timers };
+  return { peers, answerPosts, offers, expire, button, status, timers, document, window };
 }
 
 test("posts the answer once with the candidates gathered after setLocalDescription", async () => {
@@ -180,4 +186,27 @@ test("blocked autoplay shows Play and the same connection can play on tap", asyn
   assert.equal(app.status.textContent, "Live");
   assert.equal(app.button.hidden, true);
   assert.equal(app.answerPosts.length, 1);
+});
+
+
+test("a failed connection waits for a hidden tab to become visible", async () => {
+  const app = setup({ pauseOffer: true });
+  app.document.hidden = true;
+  app.expire(30000);
+  app.expire(3000);
+  assert.equal(app.offers.length, 1);
+  app.document.hidden = false;
+  app.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(app.offers.length, 2);
+});
+
+test("rotation updates the compact layout only when the breakpoint changes", () => {
+  const { window } = setup();
+  const updates = [];
+  window.dash_clientside.set_props = (id, props) => updates.push([id, props.data.compact]);
+  assert.equal(window.dash_clientside.ui.detectCompact().compact, true);
+  window.innerWidth = 900;
+  window.dispatchEvent(new Event("resize"));
+  window.dispatchEvent(new Event("orientationchange"));
+  assert.deepEqual(updates, [["ui-flags", false]]);
 });

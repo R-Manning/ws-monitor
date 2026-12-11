@@ -1,17 +1,35 @@
 // assets/clientside.js
-window.dash_clientside = Object.assign({}, window.dash_clientside, {
-  ui: {
-    detectCompact: function (n) {
-      var w = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0);
-      return { compact: w < 768 };
+(function () {
+  var lastCompact;
+  function compact() {
+    return Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0) < 768;
+  }
+  function updateCompact() {
+    var current = compact();
+    if (current !== lastCompact) {
+      lastCompact = current;
+      window.dash_clientside.set_props("ui-flags", { data: { compact: current } });
     }
   }
-});
+  window.dash_clientside = Object.assign({}, window.dash_clientside, {
+    ui: {
+      detectCompact: function () {
+        if (lastCompact === undefined) {
+          window.addEventListener("resize", updateCompact);
+          window.addEventListener("orientationchange", updateCompact);
+        }
+        lastCompact = compact();
+        return { compact: lastCompact };
+      }
+    }
+  });
+})();
 
 // The Pi accepts one answer per offer, with all ICE candidates in that answer.
 (function () {
   var active = null;
   var retryCount = 0;
+  var retryTimer = null;
   var video;
   var status;
   var playButton;
@@ -39,7 +57,10 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
 
     retryCount += 1;
     setStatus(message + " Retrying…");
-    setTimeout(connect, Math.min(3000 * retryCount, 15000));
+    retryTimer = setTimeout(function () {
+      retryTimer = null;
+      connect();
+    }, Math.min(3000 * retryCount, 15000));
   }
 
   function waitForIce(attempt) {
@@ -127,7 +148,7 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
   }
 
   function connect() {
-    if (active) return;
+    if (active || document.hidden) return;
     if (typeof RTCPeerConnection !== "function") {
       setStatus("This browser doesn't support the camera connection.");
       return;
@@ -170,7 +191,7 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
     peer.onconnectionstatechange = onConnectionChange;
     peer.oniceconnectionstatechange = onConnectionChange;
 
-    requestJson(attempt, "/webrtc/offer", {}).then(function (offer) {
+    requestJson(attempt, "/webrtc/offer", { method: "POST" }).then(function (offer) {
       if (active !== attempt) return;
       attempt.failureMessage = "Camera negotiation failed.";
       setDeadline(attempt, "Camera negotiation timed out.", 10000);
@@ -219,6 +240,9 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
     video.addEventListener("playing", function () { markPlaying(active); });
     playButton.addEventListener("click", function () {
       if (active && !playButton.hidden) play(active);
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && retryTimer === null) connect();
     });
     connect();
   }

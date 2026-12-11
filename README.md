@@ -94,12 +94,17 @@ WSM_DB_PATH=/var/lib/ws-monitor/house_environment.db
 WSM_SENSOR_MODE=hardware
 ```
 
-Create `/var/lib/ws-monitor` with ownership for the service user. Replace the
-`/opt/ws-monitor` and `User=pi` values in the templates under
-`deploy/systemd/` if the checkout or service account differs. Install the
-collector and dashboard `.service` files, then enable both independent units:
+Create `/var/lib/ws-monitor` with ownership for the service user, or keep the
+existing absolute `WSM_DB_PATH` in the environment file. Render the service files
+from the checkout. Set `--root`, `--user`, `--env-file`, and the interpreter paths
+to match your installation. If you use one environment, omit `--dashboard-python`.
+Set `--port` to the dashboard port when it differs from 8050. The renderer only
+writes unit files into the output directory.
 
 ```sh
+wsm_units=$(mktemp -d)
+python3 deploy/render-units.py --root /opt/ws-monitor --user pi --output "$wsm_units"
+sudo install -m 0644 "$wsm_units"/ws-monitor-{collector,dashboard}.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now ws-monitor-collector.service
 sudo systemctl enable --now ws-monitor-dashboard.service
@@ -109,7 +114,12 @@ Unit naming: the canonical service names are `ws-monitor-collector.service`,
 `ws-monitor-dashboard.service`, and `ws-monitor-watchdog.service` (below).
 Deployments that predate the rename may still be running as `rpiacqscript.service`,
 `dashweb.service`, and `dashweb-watchdog.service`; after the rename migration
-those old names are just aliases of the canonical units and keep working.
+those old names are just aliases of the canonical units and keep working. If
+your old names are separate units, stop and disable them when switching to
+the canonical services to avoid running two collectors.
+For existing installs, copy the rendered units over your service files, run
+`systemctl daemon-reload`, and restart the collector and dashboard. Preserve
+the existing environment file and database path.
 
 ### Resilience and automatic recovery
 
@@ -127,7 +137,7 @@ The dashboard service is hardened against three failure modes:
 
    ```sh
    sudo install -m 0755 deploy/scripts/ws-monitor-watchdog.sh /usr/local/sbin/ws-monitor-watchdog.sh
-   sudo install -m 0644 deploy/systemd/ws-monitor-watchdog.service.template /etc/systemd/system/ws-monitor-watchdog.service
+   sudo install -m 0644 "$wsm_units/ws-monitor-watchdog.service" /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now ws-monitor-watchdog.service
    ```
@@ -145,12 +155,35 @@ The dashboard service is hardened against three failure modes:
      peer objects from accumulating (the "no video after a stray offer"
      failure mode).
 
+The camera accepts POST offers. The default limit is four peers, including
+pending negotiations, with rate limits on incoming offers. Set
+`WSM_WEBRTC_MAX_PEERS` if your installation needs a different viewer limit.
+Open pages resume reconnecting if you bring the tab back into view.
+
 Use `GET /_readyz` to check collector data freshness independently of dashboard
-liveness. It returns 503 when samples are stale, absent, or unreadable.
+liveness. It returns 503 when samples are stale, absent, or unreadable. When
+`WSM_DASHBOARD_PASSWORD` is set, monitors must send credentials to `/_readyz`
+and to non-loopback `/_healthz`. The bundled loopback `/_healthz` probe is exempt.
+If an environment-file dashboard port is set, use that same port when rendering.
+
+The collector service reports readiness after the first committed sample. The
+startup timeout is 60 seconds. After startup, systemd restarts a collector that
+stops committing samples for 60 seconds or three configured sample intervals,
+whichever is longer. Update the collector service file to enable this behavior.
 
 The collector evaluates alerts after each committed sample. Each temperature,
 rate, and humidity rule has its own 150-second cooldown after a successful send.
 Telegram requests run in a separate thread so a slow request cannot delay sampling.
+SQLite retains one unsent observation per threshold rule across retries and
+collector restarts. A delayed message includes the time it was observed.
+The dashboard shows automatic and test deliveries separately, based on Telegram's
+API acknowledgment. If the database is unavailable during an outage, the
+health check can still send the outage message, though its delivery timestamp
+cannot be written until the database is available. Missing Telegram configuration
+is reported in the collector journal at startup.
+
+Flue high temperature alerts start at 425°F. The dashboard marks the live
+flue temperature red at 450°F.
 
 ### Collector outage notifications
 
@@ -167,8 +200,8 @@ Install the timer and its service with the same checkout path, user, and
 environment file as the collector. Start the timer after upgrading both services.
 
 ```sh
-sudo install -m 0644 deploy/systemd/ws-monitor-collector-health.service.template /etc/systemd/system/ws-monitor-collector-health.service
-sudo install -m 0644 deploy/systemd/ws-monitor-collector-health.timer.template /etc/systemd/system/ws-monitor-collector-health.timer
+sudo install -m 0644 "$wsm_units/ws-monitor-collector-health.service" /etc/systemd/system/
+sudo install -m 0644 "$wsm_units/ws-monitor-collector-health.timer" /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now ws-monitor-collector-health.timer
 ```
@@ -181,16 +214,21 @@ timestamp (`sampled_at`). Existing wall-clock timestamps are interpreted in
 the Pi's local time zone. Older readings recorded during the repeated hour at
 the end of daylight saving time may be an hour off because the original rows
 have no UTC offset. New rows record an explicit UTC timestamp. Retention uses
-elapsed 24-hour days.
+elapsed 24-hour days. Use `sampled_at` for external queries and chronological
+exports. Legacy `datetime` strings remain in their original local-time format.
 
 ### STT MAX31856 startup repair
 
 The STT MAX31856 on GPIO D6 has a hardware defect that restores corrupted
 threshold registers after power loss. Collector startup restores its known-good
-full-range defaults and clears the latched fault status before sampling. The
-flue MAX31856 is not changed. Repair write/readback failures stop the collector
-so systemd can report and restart it; replace the defective STT module when
-possible.
+full-range defaults and clears the latched fault status. If initialization or
+repair fails, STT is unavailable and the collector retries every 30 seconds
+while continuing to record the other sensors. Three rejected STT samples
+trigger another repair attempt during collection. MAX31856 conversions that
+stall for two seconds or report a probe fault are saved as missing readings.
+The freeze heuristic compares
+only the two thermocouples. DHT11 backoff gaps are saved as missing values and
+skipped in the consecutive failed-read counter.
 
 ## Runtime Checks and Diagnostics
 
@@ -200,6 +238,9 @@ Check service state and recent logs with:
 systemctl status ws-monitor-collector.service
 journalctl -u ws-monitor-collector.service -n 100 --no-pager
 ```
+
+The journal is the default log destination. If `WSM_LOG_DIR` is configured,
+the collector also keeps 5 MB per log file with up to three rotated copies.
 
 Run sensor diagnostics without writing a sample:
 

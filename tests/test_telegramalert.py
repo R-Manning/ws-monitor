@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -33,6 +34,22 @@ class TelegramAlertTests(unittest.TestCase):
             os.environ.update(TELEGRAM_BOT_TOKEN=self.token, TELEGRAM_CHAT_ID=self.chat)
             self.assertTrue(telegramalert.send_message(self.message))
             self.assertEqual(post.call_args.args, (self.url,))
+
+    def test_missing_configuration_is_logged_once(self):
+        with patch.dict(os.environ, TELEGRAM_BOT_TOKEN="", TELEGRAM_CHAT_ID=""), \
+                patch.object(telegramalert, "_config_warning_logged", False):
+            with self.assertLogs("ws-monitor.telegram", level="WARNING") as captured:
+                self.assertFalse(telegramalert.send_message(self.message))
+                self.assertFalse(telegramalert.send_message(self.message))
+            self.assertEqual(len(captured.output), 1)
+            self.assertIn("TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID", captured.output[0])
+
+    def test_delivery_logging_does_not_recreate_an_unavailable_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing.db"
+            with self.assertLogs("ws-monitor.telegram", level="WARNING"):
+                telegramalert.record_telegram_delivery(path, "collector health")
+            self.assertFalse(path.exists())
 
     def test_http_error_logs_only_status_and_sends_json_body(self):
         response = requests.Response()

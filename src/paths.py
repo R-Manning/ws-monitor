@@ -1,18 +1,16 @@
-# paths.py (or top of your main/watchdog.py)
+"""Paths shared by the collector, dashboard and watchdog."""
+
 import os
 from pathlib import Path
 
+
 def project_root() -> Path:
-    # repo root: .../WS_Monitor
-    return Path(__file__).resolve().parents[0]
+    return Path(__file__).resolve().parents[1]
+
 
 def default_db_path() -> Path:
-    return project_root().parent / "var" / "ws-monitor.db"
+    return project_root() / "var" / "ws-monitor.db"
+
 
 def get_db_path() -> Path:
-    # systemd (or you) can override this
-    p = Path(os.getenv("WSM_DB_PATH", default_db_path()))
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
-    
-    
+    return Path(os.getenv("WSM_DB_PATH") or default_db_path())

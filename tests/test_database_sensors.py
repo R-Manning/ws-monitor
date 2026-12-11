@@ -296,17 +296,64 @@ class SensorTests(unittest.TestCase):
         )
         self.assertEqual(stt.registers[0x0F], 0)
 
-    def test_hardware_reader_fails_when_stt_threshold_repair_cannot_be_verified(self):
+    def test_bad_stt_repair_keeps_other_channels_and_retries(self):
         modules, _ = self._hardware_modules(ignored_address=0x03)
-        with patch.dict(sys.modules, modules):
-            with self.assertRaisesRegex(RuntimeError, "startup repair failed"):
-                HardwareReader()
+        clock = _FakeClock()
+        with patch.dict(sys.modules, modules), patch("sensors._moment", clock):
+            reader = HardwareReader()
+            self.assertEqual(reader.read(), {"flueC": 300, "sttC": None, "tempC": 20, "humid": 45})
+            writes = len(reader.stt.writes)
+            reader.stt.ignored_address = None
+            clock.t += 29
+            self.assertIsNone(reader.read()["sttC"])
+            self.assertEqual(len(reader.stt.writes), writes)
+            clock.t += 1
+            self.assertEqual(reader.read()["sttC"], 300)
 
-    def test_hardware_reader_fails_when_stt_fault_latch_does_not_clear(self):
+    def test_latched_stt_fault_leaves_flue_available(self):
         modules, _ = self._hardware_modules(clear_faults=False)
         with patch.dict(sys.modules, modules):
-            with self.assertRaisesRegex(RuntimeError, "status=0x28"):
-                HardwareReader()
+            values = HardwareReader().read()
+            self.assertIsNone(values["sttC"])
+            self.assertEqual(values["flueC"], 300)
+
+    def test_repeated_invalid_stt_samples_trigger_runtime_repair(self):
+        modules, _ = self._hardware_modules()
+        with patch.dict(sys.modules, modules):
+            reader = HardwareReader()
+            reader.stt.registers[0x03] = 0
+            reader.stt.temperature = 560
+            for _ in range(3):
+                self.assertIsNone(reader.read()["sttC"])
+            self.assertEqual(reader.stt.registers[0x03], 0)
+            reader.stt.temperature = 300
+            self.assertEqual(reader.read()["sttC"], 300)
+            self.assertEqual(reader.stt.registers[0x03], 0x7F)
+
+    def test_plausible_read_is_rejected_if_the_stt_probe_is_open(self):
+        modules, _ = self._hardware_modules()
+        with patch.dict(sys.modules, modules):
+            reader = HardwareReader()
+            reader.stt.registers[0x0F] = 0x01
+            values = reader.read()
+            self.assertIsNone(values["sttC"])
+            self.assertEqual(values["flueC"], 300)
+
+    def test_stalled_stt_conversion_returns_other_channels(self):
+        modules, _ = self._hardware_modules()
+        clock = _FakeClock()
+
+        def advance(seconds):
+            clock.t += seconds
+
+        with patch.dict(sys.modules, modules), patch("sensors._moment", clock), \
+                patch("sensors.time.sleep", side_effect=advance):
+            reader = HardwareReader()
+            reader.stt.oneshot_pending = True
+            values = reader.read()
+            self.assertIsNone(values["sttC"])
+            self.assertEqual(values["flueC"], 300)
+            self.assertEqual(values["tempC"], 20)
 
     def test_auto_mode_propagates_hardware_initialization_errors(self):
         with patch("sensors.HardwareReader", side_effect=RuntimeError("SPI unavailable")):
@@ -328,6 +375,7 @@ class SensorTests(unittest.TestCase):
                 acc = list(dht.accesses)
 
                 out2 = reader.read()
+                self.assertEqual(reader.skipped_fields, {"tempC", "humid"})
                 self.assertIsNone(out2["humid"])
                 self.assertEqual(
                     list(dht.accesses), acc, "DHT must not be probed during cooldown"
@@ -409,6 +457,14 @@ class SensorTests(unittest.TestCase):
                 self.clear_faults = clear_faults
                 self.temperature = 300.0  # defaults: ~572 F, plausible for both channels
                 type(self).instances.append(self)
+
+            oneshot_pending = False
+
+            def initiate_one_shot_measurement(self):
+                pass
+
+            def unpack_temperature(self):
+                return self.temperature
 
             def _write_u8(self, address, value):
                 self.writes.append((address, value))

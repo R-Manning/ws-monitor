@@ -39,7 +39,7 @@ class WebRTCErrorTests(unittest.TestCase):
         with patch.object(self.dashboard, "CAMERA_ENABLED", True):
             with patch.object(self.dashboard, "_ensure_webrtc_running", side_effect=self.error):
                 with contextlib.redirect_stdout(log):
-                    response = self.client.get("/webrtc/offer")
+                    response = self.client.post("/webrtc/offer")
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.get_data(as_text=True), "Camera connection failed")
         self.assertIn("FileNotFoundError", log.getvalue())
@@ -166,6 +166,7 @@ class WebRTCErrorTests(unittest.TestCase):
             with patch.multiple(
                 self.dashboard,
                 CAMERA_ENABLED=True,
+                MAX_WEBRTC_PEERS=2,
                 RTCPeerConnection=Peer,
                 _webrtc_loop=loop,
                 _webrtc_player=SimpleNamespace(video=object()),
@@ -175,7 +176,8 @@ class WebRTCErrorTests(unittest.TestCase):
                 _pending_peer_connections={},
                 _pc_started={},
             ), patch.object(self.dashboard, "_schedule_stop_if_idle") as idle:
-                offers = [self.client.get("/webrtc/offer").json for _ in range(2)]
+                offers = [self.client.post("/webrtc/offer").json for _ in range(2)]
+                self.assertEqual(self.client.post("/webrtc/offer").status_code, 503)
                 pending = self.dashboard._pending_peer_connections
                 failed = pending[offers[0]["pc_id"]][0]
                 survivor = pending[offers[1]["pc_id"]][0]
