@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 from typing import Optional, Union
 
+from paths import get_db_path, project_root
+
 try:
     from dotenv import load_dotenv
 except ImportError:  # The collector remains usable with shell environment only.
@@ -26,15 +28,11 @@ class Config:
     retries: int = 2
 
 
-def default_db_path() -> Path:
-    return Path(__file__).resolve().parents[1] / "var" / "ws-monitor.db"
-
-
 def load_config(db_path: Optional[Union[str, Path]] = None, sensor_mode: Optional[str] = None) -> Config:
     """Load safe defaults and optional environment overrides."""
     if load_dotenv is not None:
-        load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-    path = Path(db_path or os.getenv("WSM_DB_PATH", default_db_path()))
+        load_dotenv(project_root() / ".env")
+    path = Path(db_path) if db_path else get_db_path()
     interval = os.getenv("WSM_SAMPLE_INTERVAL")
     history = os.getenv("WSM_HISTORY_DAYS")
     sample_interval = float(interval) if interval else None

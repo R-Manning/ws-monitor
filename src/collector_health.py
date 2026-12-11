@@ -15,7 +15,7 @@ from typing import Optional
 
 from config import load_config
 from database import latest_sample_epoch, settings, stale_after
-from telegramalert import send_message
+from telegramalert import record_telegram_delivery, send_message
 
 logger = logging.getLogger("ws-monitor.collector-health")
 
@@ -72,9 +72,16 @@ def check(
     age = now - latest if latest is not None else None
     limit = stale_after(period)
 
+    def send_status(message: str) -> bool:
+        if not send_message(message):
+            return False
+        if db_path.is_file():
+            record_telegram_delivery(db_path, "collector health")
+        return True
+
     if age is not None and 0 <= age <= limit:
         state = AlertState()
-        if previous.outage_alerted and not send_message("[RECOVERY] Stove monitor collector is writing samples again."):
+        if previous.outage_alerted and not send_status("[RECOVERY] Stove monitor collector is writing samples again."):
             state = AlertState(outage_alerted=True)
     else:
         since = previous.unavailable_since
@@ -85,7 +92,7 @@ def check(
             if age is not None:
                 reason = "the latest sample is dated in the future" if age < 0 else f"last sample was {age:.0f}s ago"
             logger.warning("Stove monitor collector unavailable: %s", reason)
-            alerted = send_message(f"[ALERT] Stove monitor collector data unavailable ({reason}).")
+            alerted = send_status(f"[ALERT] Stove monitor collector data unavailable ({reason}).")
         state = AlertState(since, alerted)
 
     if state != previous:

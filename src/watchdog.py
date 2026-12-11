@@ -3,17 +3,14 @@ import os
 import threading
 import time
 from collections import deque
+from datetime import datetime
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple, Set, Optional, Deque
 
-try:
-    from telegramalert import send_message
-except ImportError:  # Alerting is optional and must not disable acquisition.
-    def send_message(message: str) -> bool:
-        return False
+from telegramalert import record_telegram_delivery, send_message
 
-from metrics import get_metrics
+from metrics import get_metric_snapshot
 from database import connect, initialize
 from paths import get_db_path
 
@@ -33,7 +30,7 @@ DB_NAME = str(get_db_path())
 STUCK_WINDOW_S = max(30.0, float(os.getenv("WSM_STUCK_WINDOW_S", "300")))
 STUCK_PEER_DELTA_F = max(0.1, float(os.getenv("WSM_STUCK_PEER_DELTA_F", "1.0")))
 
-STUCK_SENSORS = ("tempF", "humid", "flueF", "sttF")
+STUCK_SENSORS = ("flueF", "sttF")
 
 # Metrics keys used by update_metrics()
 # metrics[0] = current; metrics[1] = rate/min
@@ -106,12 +103,18 @@ class AlertDelivery:
 
 
 def _deliver(
-    delivery: Optional[AlertDelivery], category: str, message: str, on_success: Callable[[], None]
+    delivery: Optional[AlertDelivery], category: str, message: str,
+    on_success: Callable[[], None], db_path: Optional[str],
 ) -> bool:
-    if delivery is not None:
-        return delivery.submit(category, message, on_success)
-    if send_message(message):
+    def record() -> None:
+        if db_path is not None:
+            record_telegram_delivery(db_path, category)
         on_success()
+
+    if delivery is not None:
+        return delivery.submit(category, message, record)
+    if send_message(message):
+        record()
     return True
 
 
@@ -151,22 +154,26 @@ def _threshold_messages(metrics: Tuple[dict, dict]) -> Dict[str, str]:
 
 
 def watchdog(db_path: Optional[str] = None, *, delivery: Optional[AlertDelivery] = None) -> None:
-    """Send active threshold alerts, with an independent cooldown for each rule."""
+    """Keep one unsent observation per rule, including across collector restarts."""
     path = db_path or DB_NAME
     try:
         _ensure_database(path)
-        current, rate = get_metrics(path, ensure_schema=False)
-        messages = _threshold_messages((current, rate))
-        if not messages:
-            return
-        with connect(path) as conn:
-            last_sent = dict(conn.execute("SELECT rule, sent_at FROM threshold_cooldown"))
+        snapshot = get_metric_snapshot(path, ensure_schema=False)
+        messages = _threshold_messages(tuple(snapshot.rows))
         now = time.time()
-        due = {
-            rule: message for rule, message in messages.items()
-            if rule not in last_sent or not 0 <= now - last_sent[rule] < ALERT_DELAY_SEC
-        }
-        if not due:
+        with connect(path) as conn:
+            if messages:
+                last_sent = dict(conn.execute("SELECT rule, sent_at FROM threshold_cooldown"))
+                conn.executemany(
+                    "INSERT INTO threshold_pending(rule, message, observed_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(rule) DO NOTHING",
+                    ((rule, message, snapshot.sampled_at) for rule, message in messages.items()
+                     if rule not in last_sent or not 0 <= now - last_sent[rule] < ALERT_DELAY_SEC),
+                )
+            pending = conn.execute(
+                "SELECT rule, message, observed_at FROM threshold_pending ORDER BY observed_at, rowid"
+            ).fetchall()
+        if not pending:
             return
 
         def record_threshold_delivery() -> None:
@@ -175,23 +182,35 @@ def watchdog(db_path: Optional[str] = None, *, delivery: Optional[AlertDelivery]
                 conn.executemany(
                     "INSERT INTO threshold_cooldown(rule, sent_at) VALUES (?, ?) "
                     "ON CONFLICT(rule) DO UPDATE SET sent_at=excluded.sent_at",
-                    ((rule, sent_at) for rule in due),
+                    ((rule, sent_at) for rule, _, _ in pending),
                 )
-                # Keep the legacy dashboard's last-delivery timestamp populated.
+                conn.executemany("DELETE FROM threshold_pending WHERE rule = ?",
+                                 ((rule,) for rule, _, _ in pending))
                 conn.execute("UPDATE watchDog SET emailtimelastsent = datetime('now','localtime')")
 
-        _deliver(delivery, "threshold", "\n".join(due.values()), record_threshold_delivery)
+        lines = []
+        for rule, message, observed_at in pending:
+            if messages.get(rule) != message or now - observed_at >= 10:
+                observed = datetime.fromtimestamp(observed_at).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+                message = f"{message} (observed {observed})"
+            lines.append(message)
+        _deliver(delivery, "threshold", "\n".join(lines), record_threshold_delivery, path)
     except Exception:
         logger.exception("unable to evaluate or record threshold alert")
 
 
-def sensor_health_check(bad_sensors: Set[str], *, delivery: Optional[AlertDelivery] = None) -> None:
+def sensor_health_check(
+    bad_sensors: Set[str], *, skipped_sensors: Optional[Set[str]] = None,
+    delivery: Optional[AlertDelivery] = None, db_path: Optional[str] = None,
+) -> None:
     """Update consecutive failure counts and reconcile them with delivered alerts."""
     now = _monotonic()
     messages: List[str] = []
     reported: Dict[str, bool] = {}
 
     for sensor in failure_counts:
+        if skipped_sensors and sensor in skipped_sensors:
+            continue
         if sensor in bad_sensors:
             failure_counts[sensor] += 1
             if (failure_counts[sensor] >= FAIL_THRESHOLD
@@ -214,7 +233,7 @@ def sensor_health_check(bad_sensors: Set[str], *, delivery: Optional[AlertDelive
                 last_alert_time[sensor] = _monotonic()
 
     if messages:
-        _deliver(delivery, "sensor health", "\n".join(messages), record_sensor_delivery)
+        _deliver(delivery, "sensor health", "\n".join(messages), record_sensor_delivery, db_path)
 
 
 def _sensor_frozen(sensor: str, now: float) -> bool:
@@ -285,7 +304,7 @@ def stuck_sensor_check(
         ref = _stuck_value[sensor]
         if ref is not None and value is not None and value != ref:
             ref = None
-        freezing = _sensor_frozen(sensor, now) and _peer_active(sensor, now)
+        freezing = value is not None and _sensor_frozen(sensor, now) and _peer_active(sensor, now)
         if ref is None and freezing:
             ref = _stuck_windows[sensor][0][1]
         _stuck_value[sensor] = ref
@@ -307,7 +326,7 @@ def stuck_sensor_check(
     def record_stuck_delivery() -> None:
         _stuck_in_alert.update(reported)
 
-    if messages and _deliver(delivery, "stuck sensor", "\n".join(messages), record_stuck_delivery):
+    if messages and _deliver(delivery, "stuck sensor", "\n".join(messages), record_stuck_delivery, db_path or DB_NAME):
         for sensor, stuck in reported.items():
             if stuck:
                 _stuck_last_alert_time[sensor] = now

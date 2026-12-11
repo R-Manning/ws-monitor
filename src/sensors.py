@@ -31,6 +31,12 @@ _MAX31856_STT_DEFAULTS = {
 }
 _MAX31856_SR = 0x0F
 _MAX31856_FAULTCLR = 0x02
+# Cold-junction and thermocouple ranges, input voltage and open probe.
+# The high/low threshold alarm bits alone do not invalidate the measurement.
+_MAX31856_INVALID_READING = 0xC3
+_MAX31856_CONVERSION_TIMEOUT_S = 2.0
+_STT_RETRY_S = 30.0
+_STT_REPAIR_AFTER_BAD_READS = 3
 
 
 def _valid(value: object) -> bool:
@@ -85,17 +91,23 @@ class HardwareReader:
         spi = board.SPI()
         self.dht = adafruit_dht.DHT11(board.D18)
         flue_cs = digitalio.DigitalInOut(board.D5)
-        stt_cs = digitalio.DigitalInOut(board.D6)
         flue_cs.direction = digitalio.Direction.OUTPUT
-        stt_cs.direction = digitalio.Direction.OUTPUT
         self.flue = adafruit_max31856.MAX31856(spi, flue_cs, adafruit_max31856.ThermocoupleType.K)
-        self.stt = adafruit_max31856.MAX31856(spi, stt_cs, adafruit_max31856.ThermocoupleType.K)
-        self._repair_stt_thresholds()
+        self._spi = spi
+        self._stt_pin = board.D6
+        self._digitalio = digitalio
+        self._max31856 = adafruit_max31856
+        self.stt = None
+        self._stt_ready = False
+        self._stt_retry_at = 0.0
+        self._stt_bad_reads = 0
+        self._prepare_stt(_moment())
 
         # The DHT11 bit-bangs its GPIO; after a failed read it can wedge and
         # block for seconds. Back off re-probing it for a while so a flaky
         # sensor does not stall the tick — flue/stt readings keep flowing.
         self._dht_available_after = 0.0
+        self.skipped_fields: set[str] = set()
         try:
             self._dht_cooldown_s = max(0.0, float(os.getenv("WSM_DHT_COOLDOWN_S", "30")))
         except (TypeError, ValueError):
@@ -106,6 +118,28 @@ class HardwareReader:
         # clamp are always rejected; these bound what "sane" means above that.
         self._stt_max_f = _env_max_f("WSM_STT_MAX_F", 1100.0)
         self._flue_max_f = _env_max_f("WSM_FLUE_MAX_F", 850.0)
+
+    def _prepare_stt(self, now: float) -> None:
+        if self._stt_ready or now < self._stt_retry_at:
+            return
+        try:
+            if self.stt is None:
+                cs = self._digitalio.DigitalInOut(self._stt_pin)
+                try:
+                    cs.direction = self._digitalio.Direction.OUTPUT
+                    self.stt = self._max31856.MAX31856(
+                        self._spi, cs, self._max31856.ThermocoupleType.K
+                    )
+                except Exception:
+                    cs.deinit()
+                    raise
+            self._repair_stt_thresholds()
+        except Exception as exc:
+            self._stt_retry_at = now + _STT_RETRY_S
+            logger.warning("STT unavailable. Repair will retry in %.0fs (%s)", _STT_RETRY_S, exc)
+            return
+        self._stt_ready = True
+        self._stt_bad_reads = 0
 
     def _repair_stt_thresholds(self) -> None:
         """Restore the defective STT module's power-on threshold defaults."""
@@ -126,10 +160,23 @@ class HardwareReader:
                 f"thresholds={actual!r}, status=0x{status:02X}"
             )
 
+    @staticmethod
+    def _read_thermocouple(sensor) -> tuple[float, int]:
+        # The driver's temperature property waits indefinitely for the one-shot bit.
+        sensor.initiate_one_shot_measurement()
+        deadline = _moment() + _MAX31856_CONVERSION_TIMEOUT_S
+        while sensor.oneshot_pending:
+            if _moment() >= deadline:
+                raise TimeoutError("MAX31856 conversion timed out")
+            time.sleep(0.01)
+        return sensor.unpack_temperature(), sensor._read_register(_MAX31856_SR, 1)[0]
+
     def read(self) -> Dict[str, Optional[float]]:
         result: Dict[str, Optional[float]] = {}
         now = _moment()
+        self.skipped_fields.clear()
         if now < self._dht_available_after:
+            self.skipped_fields.update(("tempC", "humid"))
             result.update(humid=None, tempC=None)
         else:
             try:
@@ -140,13 +187,21 @@ class HardwareReader:
                 self._dht_available_after = now + self._dht_cooldown_s
             else:
                 self._dht_available_after = 0.0
+        self._prepare_stt(_moment())
         for field, sensor in (("flueC", self.flue), ("sttC", self.stt)):
+            if field == "sttC" and not self._stt_ready:
+                result[field] = None
+                continue
             max_f = self._flue_max_f if field == "flueC" else self._stt_max_f
             try:
-                raw = sensor.temperature
+                raw, status = self._read_thermocouple(sensor)
             except Exception:
-                raw = None
-            if raw is not None and _plausible(raw, max_f):
+                raw, status = None, 0
+            if status & _MAX31856_INVALID_READING:
+                logger.warning("%s read rejected (MAX31856 status 0x%02X)", field, status)
+                self._rearm(field)
+                result[field] = None
+            elif _plausible(raw, max_f):
                 result[field] = raw
             else:
                 if raw is not None:
@@ -156,6 +211,11 @@ class HardwareReader:
                     )
                     self._rearm(field)
                 result[field] = None
+            if field == "sttC":
+                self._stt_bad_reads = self._stt_bad_reads + 1 if result[field] is None else 0
+                if self._stt_bad_reads >= _STT_REPAIR_AFTER_BAD_READS:
+                    self._stt_ready = False
+                    self._stt_retry_at = _moment()
         return result
 
     def _rearm(self, field: str) -> None:

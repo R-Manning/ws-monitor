@@ -49,8 +49,9 @@ def test_optional_login_covers_dashboard_and_signaling(dashboard):
     dashboard.DASHBOARD_PASSWORD = "test-password"
     header = "Basic " + base64.b64encode(b"review:test-password").decode()
     with dashboard.server.test_client() as client:
-        for path in ("/", "/webrtc/offer", "/_readyz"):
+        for path in ("/", "/_readyz"):
             assert client.get(path).status_code == 401
+        assert client.post("/webrtc/offer").status_code == 401
         assert client.post("/webrtc/answer").status_code == 401
         assert client.get("/", headers={"Authorization": header}).status_code == 200
         assert client.get("/_healthz").status_code == 200
@@ -69,3 +70,41 @@ def test_graph_orders_the_repeated_hour_by_absolute_time(dashboard):
         datetime(2026, 11, 1, 6, 0, 5, tzinfo=timezone.utc),
     ]
     assert list(chart.data[1].y) == [500, 550]
+
+
+def test_webrtc_offer_rate_limit_runs_before_camera_allocation(dashboard):
+    dashboard.CAMERA_ENABLED = True
+    client = dashboard.server.test_client()
+    assert client.get("/webrtc/offer").status_code == 405
+    with patch.object(dashboard, "_ensure_webrtc_running", side_effect=RuntimeError) as startup:
+        for _ in range(dashboard.OFFER_LIMIT_PER_IP):
+            assert client.post("/webrtc/offer").status_code == 503
+        assert client.post("/webrtc/offer").status_code == 429
+        assert startup.call_count == dashboard.OFFER_LIMIT_PER_IP
+
+
+def test_webrtc_answer_rejects_bad_bodies_with_json(dashboard):
+    with dashboard.server.test_client() as client:
+        for payload, mime in (("hello", "text/plain"), ("{", "application/json")):
+            response = client.post("/webrtc/answer", data=payload, content_type=mime)
+            assert response.status_code == 400
+            assert response.json == {"error": "Invalid WebRTC answer"}
+        response = client.post("/webrtc/answer", json={"sdp": "x" * 65536})
+        assert response.status_code == 413
+
+
+def test_dashboard_uses_validated_sample_settings(dashboard):
+    with connect(dashboard.DB_PATH) as conn:
+        conn.execute("UPDATE settings SET sampleFreq=-1, rateDenominator='invalid'")
+    assert dashboard._get_settings_raw() == (5, 60)
+
+
+def test_dashboard_separates_telegram_test_and_automatic_history(dashboard):
+    with connect(dashboard.DB_PATH) as conn:
+        conn.execute("INSERT INTO telegram_delivery VALUES ('sensor health', 100)")
+    with patch.object(dashboard, "send_message", return_value=True):
+        dashboard.send_test_alert(1)
+    automatic, _, test = dashboard.last_telegram_sent(1).children
+    assert "(sensor health)" in automatic
+    assert test.startswith("Last test Telegram:")
+    assert "never" not in test

@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=DASHWEB_SERVICE=ws-monitor-dashboard.service
+Environment=WSM_DASHBOARD_PORT=8050
 ExecStart=/usr/local/sbin/ws-monitor-watchdog.sh
 Restart=always
 RestartSec=5

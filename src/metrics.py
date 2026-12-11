@@ -7,7 +7,7 @@ from typing import Any, Optional, Union
 import sqlite3
 import time
 
-from database import connect, initialize, latest_sample_epoch, settings, stale_after
+from database import connect, initialize, latest_sample_epoch, rate_window_seconds, settings, stale_after
 
 METRIC_COLUMNS = (
     ("flueF", "Flue (F)"),
@@ -31,6 +31,7 @@ class MetricSnapshot:
     last_sample: Optional[str]
     age_seconds: Optional[float]
     fresh: bool
+    sampled_at: Optional[float] = None
 
 
 def get_metric_snapshot(
@@ -43,11 +44,7 @@ def get_metric_snapshot(
             initialize(conn)
         conn.execute("BEGIN")
         sample_period, _ = settings(conn)
-        configured_window = conn.execute("SELECT rateDenominator FROM settings LIMIT 1").fetchone()
-        try:
-            rate_window = max(1, int(configured_window[0])) if configured_window else 60
-        except (TypeError, ValueError, OverflowError):
-            rate_window = 60
+        rate_window = rate_window_seconds(conn)
         current_epoch = time.time() if now is None else now.timestamp()
         latest = latest_sample_epoch(conn, now=current_epoch)
         age_seconds = current_epoch - latest if latest is not None else None
@@ -86,7 +83,7 @@ def get_metric_snapshot(
         {"Data-Type": "Current Values", **{k: _rounded(v) for k, v in current.items()}},
         {"Data-Type": "Rate/minute", **{k: _rounded(v) for k, v in rates.items()}},
     ]
-    return MetricSnapshot(values, last_sample, age_seconds, fresh)
+    return MetricSnapshot(values, last_sample, age_seconds, fresh, latest)
 
 
 def get_metrics(

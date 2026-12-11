@@ -149,6 +149,58 @@ class RuntimeBehaviorTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM stove_room").fetchone(), (2,))
                 self.assertEqual(conn.execute("SELECT rule FROM threshold_cooldown").fetchone(), ("flue_high",))
 
+    def test_threshold_excursion_is_delivered_after_in_flight_send_and_restart(self):
+        started, release = Event(), Event()
+
+        def first_send(_message):
+            started.set()
+            return release.wait(2)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "samples.db")
+            with connect(path) as conn:
+                initialize(conn)
+                insert_sample(conn, {"tempF": 64})
+            with patch.object(watchdog, "send_message", side_effect=first_send):
+                delivery = watchdog.AlertDelivery()
+                try:
+                    watchdog.watchdog(path, delivery=delivery)
+                    self.assertTrue(started.wait(1))
+                    with connect(path) as conn:
+                        insert_sample(conn, {"tempF": 70, "flueF": 451})
+                    watchdog.watchdog(path, delivery=delivery)
+                    with connect(path) as conn:
+                        insert_sample(conn, {"tempF": 70, "flueF": 400})
+                finally:
+                    release.set()
+                    delivery.close()
+            with patch.object(watchdog, "send_message", side_effect=[False, True]) as send:
+                watchdog.watchdog(path)
+                watchdog.watchdog(path)
+                watchdog.watchdog(path)
+                self.assertEqual(send.call_count, 2)
+                self.assertIn("Flue High Temperature: 451 (observed", send.call_args.args[0])
+            with connect(path) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM threshold_pending").fetchone(), (0,))
+                self.assertEqual(conn.execute("SELECT category FROM telegram_delivery").fetchone(), ("threshold",))
+
+    def test_skipped_dht_reads_do_not_increase_or_reset_failure_count(self):
+        with patch.multiple(
+            watchdog,
+            failure_counts={key: 0 for key in watchdog.failure_counts},
+            last_alert_time={key: float("-inf") for key in watchdog.failure_counts},
+            in_failure_state={key: False for key in watchdog.failure_counts},
+        ), patch.object(watchdog, "send_message", return_value=True) as send:
+            for _ in range(2):
+                watchdog.sensor_health_check({"tempF", "humid"})
+                for _ in range(5):
+                    watchdog.sensor_health_check({"tempF", "humid"}, skipped_sensors={"tempF", "humid"})
+            send.assert_not_called()
+            self.assertEqual(watchdog.failure_counts["tempF"], 2)
+            for _ in range(watchdog.FAIL_THRESHOLD - 2):
+                watchdog.sensor_health_check({"tempF", "humid"})
+            send.assert_called_once()
+
     def test_metrics_preserve_null_values_for_dashboard_consumers(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "empty.db"
@@ -288,11 +340,17 @@ class StuckSensorTests(unittest.TestCase):
         self.assertEqual([call.args[0].split()[0] for call in send.call_args_list],
                          ["[ALERT]", "[RECOVERY]", "[RECOVERY]"])
 
+    def test_flat_dht_channels_do_not_trigger_during_a_burn(self):
+        with patch.object(watchdog, "send_message", return_value=True) as send:
+            for i in range(15):
+                self._tick({"tempF": 69.8, "humid": 42, "flueF": 250 + i, "sttF": 350 + i})
+        send.assert_not_called()
+
     def test_none_reads_never_count_as_value_change(self):
         with patch.object(watchdog, "send_message", return_value=True) as send:
             for i in range(13):
                 stt = 75.0 if i % 2 == 0 else None
-                self._tick({"tempF": 75.0 + 0.2 * i, "humid": 45.0, "flueF": 74.0, "sttF": stt})
+                self._tick({"tempF": 75.0 + 0.2 * i, "humid": 45.0, "flueF": 74.0 + 0.2 * i, "sttF": stt})
         send.assert_called_once()
         self.assertIn("[ALERT]", send.call_args.args[0])
         self.assertTrue(watchdog._stuck_in_alert["sttF"])

@@ -21,10 +21,12 @@ class ManagedConnection(sqlite3.Connection):
             self.close()
 
 
-def connect(path: Union[str, Path]) -> sqlite3.Connection:
+def connect(path: Union[str, Path], *, create: bool = True) -> sqlite3.Connection:
     p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(p, timeout=10, factory=ManagedConnection)
+    if create:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    target = p if create else p.resolve().as_uri() + "?mode=rw"
+    conn = sqlite3.connect(target, uri=not create, timeout=10, factory=ManagedConnection)
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA synchronous=NORMAL")
     return conn
@@ -107,6 +109,15 @@ def initialize(conn: sqlite3.Connection) -> None:
                 rule TEXT PRIMARY KEY,
                 sent_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS threshold_pending (
+                rule TEXT PRIMARY KEY,
+                message TEXT NOT NULL,
+                observed_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS telegram_delivery (
+                category TEXT PRIMARY KEY,
+                sent_at REAL NOT NULL
+            );
             INSERT INTO settings(sampleFreq, dataHist, graphRange, rateDenominator)
             SELECT 5, 7, 12, 60 WHERE NOT EXISTS (SELECT 1 FROM settings);
             INSERT INTO watchDog (emailtimelastsent)
@@ -187,6 +198,14 @@ def settings(conn: sqlite3.Connection, default_interval: float = 5.0, default_hi
     except (TypeError, ValueError, OverflowError):
         history = default_history
     return interval, history
+
+
+def rate_window_seconds(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT rateDenominator FROM settings LIMIT 1").fetchone()
+    try:
+        return max(1, int(row[0])) if row else 60
+    except (TypeError, ValueError, OverflowError):
+        return 60
 
 
 def sync_runtime_settings(
