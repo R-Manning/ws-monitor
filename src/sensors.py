@@ -108,6 +108,7 @@ class HardwareReader:
         # sensor does not stall the tick — flue/stt readings keep flowing.
         self._dht_available_after = 0.0
         self.skipped_fields: set[str] = set()
+        self.extreme_readings: dict[str, float] = {}
         try:
             self._dht_cooldown_s = max(0.0, float(os.getenv("WSM_DHT_COOLDOWN_S", "30")))
         except (TypeError, ValueError):
@@ -175,6 +176,7 @@ class HardwareReader:
         result: Dict[str, Optional[float]] = {}
         now = _moment()
         self.skipped_fields.clear()
+        self.extreme_readings.clear()
         if now < self._dht_available_after:
             self.skipped_fields.update(("tempC", "humid"))
             result.update(humid=None, tempC=None)
@@ -211,6 +213,10 @@ class HardwareReader:
                     )
                     self._rearm(field)
                 result[field] = None
+            if result[field] is None and _valid(raw):
+                suspect_f = raw * 1.8 + 32.0
+                if math.isfinite(suspect_f):
+                    self.extreme_readings["sttF" if field == "sttC" else "flueF"] = round(suspect_f, 1)
             if field == "sttC":
                 self._stt_bad_reads = self._stt_bad_reads + 1 if result[field] is None else 0
                 if self._stt_bad_reads >= _STT_REPAIR_AFTER_BAD_READS:

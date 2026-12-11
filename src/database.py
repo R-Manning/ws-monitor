@@ -76,6 +76,37 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
             time.sleep(0.05)
 
 
+
+def _migrate_threshold_alerts(conn: sqlite3.Connection) -> None:
+    pending = {row[1] for row in conn.execute("PRAGMA table_info(threshold_pending)")}
+    if "episode" not in pending:
+        conn.execute("ALTER TABLE threshold_pending RENAME TO threshold_pending_legacy")
+        conn.execute("""
+            CREATE TABLE threshold_pending (
+                id INTEGER PRIMARY KEY, rule TEXT NOT NULL, message TEXT NOT NULL,
+                observed_at REAL NOT NULL, episode INTEGER NOT NULL DEFAULT 0,
+                first_value REAL, peak_value REAL, UNIQUE(rule, episode)
+            )
+        """)
+        for rule, message, observed_at in conn.execute(
+            "SELECT rule, message, observed_at FROM threshold_pending_legacy"
+        ):
+            try:
+                value = float(message.rsplit(": ", 1)[-1])
+                if not math.isfinite(value):
+                    value = None
+            except ValueError:
+                value = None
+            conn.execute(
+                "INSERT INTO threshold_pending(rule, message, observed_at, first_value, peak_value) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (rule, message, observed_at, value, value),
+            )
+        conn.execute("DROP TABLE threshold_pending_legacy")
+    cooldown = {row[1] for row in conn.execute("PRAGMA table_info(threshold_cooldown)")}
+    if "episode" not in cooldown:
+        conn.execute("ALTER TABLE threshold_cooldown ADD COLUMN episode INTEGER NOT NULL DEFAULT 0")
+
 def initialize(conn: sqlite3.Connection) -> None:
     _enable_wal(conn)
     try:
@@ -107,12 +138,17 @@ def initialize(conn: sqlite3.Connection) -> None:
             );
             CREATE TABLE IF NOT EXISTS threshold_cooldown (
                 rule TEXT PRIMARY KEY,
-                sent_at REAL NOT NULL
+                sent_at REAL NOT NULL,
+                episode INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS threshold_pending (
-                rule TEXT PRIMARY KEY,
-                message TEXT NOT NULL,
-                observed_at REAL NOT NULL
+                id INTEGER PRIMARY KEY, rule TEXT NOT NULL, message TEXT NOT NULL,
+                observed_at REAL NOT NULL, episode INTEGER NOT NULL DEFAULT 0,
+                first_value REAL, peak_value REAL, UNIQUE(rule, episode)
+            );
+            CREATE TABLE IF NOT EXISTS threshold_state (
+                rule TEXT PRIMARY KEY, episode INTEGER NOT NULL, active INTEGER NOT NULL,
+                clear_count INTEGER NOT NULL, sampled_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS telegram_delivery (
                 category TEXT PRIMARY KEY,
@@ -124,6 +160,7 @@ def initialize(conn: sqlite3.Connection) -> None:
             SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM watchDog);
         """)
         _migrate_samples(conn)
+        _migrate_threshold_alerts(conn)
         conn.commit()
     except Exception:
         conn.rollback()

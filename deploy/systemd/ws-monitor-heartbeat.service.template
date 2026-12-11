@@ -1,0 +1,10 @@
+[Unit]
+Description=Send a collector heartbeat to an external watchdog
+
+[Service]
+Type=oneshot
+User=pi
+WorkingDirectory=/opt/ws-monitor
+EnvironmentFile=-/etc/ws-monitor/ws-monitor.env
+ExecStart=/opt/ws-monitor/.venv/bin/python /opt/ws-monitor/src/external_heartbeat.py
+TimeoutStartSec=20

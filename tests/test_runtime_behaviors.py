@@ -172,7 +172,7 @@ class RuntimeBehaviorTests(unittest.TestCase):
 
     def test_sample_still_commits_if_threshold_enrollment_fails(self):
         def fail_mid_enrollment(conn):
-            conn.execute("INSERT INTO threshold_pending VALUES ('flue_high', 'partial alert', 1)")
+            conn.execute("INSERT INTO threshold_pending(rule, message, observed_at) VALUES ('flue_high', 'partial alert', 1)")
             raise RuntimeError("threshold enrollment failed")
 
         with tempfile.TemporaryDirectory() as directory:
@@ -213,7 +213,7 @@ class RuntimeBehaviorTests(unittest.TestCase):
             path = str(Path(directory) / "samples.db")
             with connect(path) as conn:
                 initialize(conn)
-                insert_sample(conn, {"tempF": 64})
+                insert_sample(conn, {"sttF": 700})
             with patch.object(watchdog, "send_message", side_effect=first_send):
                 delivery = watchdog.AlertDelivery()
                 try:
@@ -236,6 +236,101 @@ class RuntimeBehaviorTests(unittest.TestCase):
             with connect(path) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM threshold_pending").fetchone(), (0,))
                 self.assertEqual(conn.execute("SELECT category FROM telegram_delivery").fetchone(), ("threshold",))
+
+    def test_stove_alerts_send_even_while_ambient_worker_is_blocked(self):
+        ambient_started, release, urgent_sent = Event(), Event(), Event()
+
+        def send(message):
+            if message.startswith("Room"):
+                ambient_started.set()
+                return release.wait(2)
+            self.assertIn("Flue High Temperature: 451", message)
+            self.assertIn("Stove High Temperature: 700", message)
+            urgent_sent.set()
+            return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "samples.db")
+            with connect(path) as conn:
+                initialize(conn)
+                insert_sample(conn, {"tempF": 64})
+            with patch.object(watchdog, "send_message", side_effect=send):
+                delivery = watchdog.AlertDelivery()
+                try:
+                    watchdog.watchdog(path, delivery=delivery)
+                    self.assertTrue(ambient_started.wait(1))
+                    with connect(path) as conn:
+                        insert_sample(conn, {"flueF": 451, "sttF": 700})
+                    watchdog.watchdog(path, delivery=delivery)
+                    self.assertTrue(urgent_sent.wait(1))
+                finally:
+                    release.set()
+                    delivery.close()
+
+    def test_rearm_requires_two_valid_clear_samples_and_resets_cooldown_for_new_event(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "samples.db")
+            with connect(path) as conn:
+                initialize(conn)
+            with patch.object(watchdog.time, "time", return_value=1750000000) as clock, \
+                    patch.object(watchdog, "send_message", return_value=True) as send:
+                for index, val in enumerate((426, 424, 426, 424, None, 424, 426, 424, 424, 426)):
+                    clock.return_value = 1750000000 + 5 * index
+                    with connect(path) as conn:
+                        insert_sample(conn, {"flueF": val})
+                    watchdog.watchdog(path)
+                    watchdog.watchdog(path)  # Rechecking a sample must not count it twice.
+                self.assertEqual(send.call_count, 2)
+                self.assertTrue(all("Flue High Temperature: 426" in call.args[0]
+                                    for call in send.call_args_list))
+                clock.return_value += 149
+                with connect(path) as conn:
+                    insert_sample(conn, {"flueF": 426})
+                watchdog.watchdog(path)
+                self.assertEqual(send.call_count, 2)
+                clock.return_value += 1
+                with connect(path) as conn:
+                    insert_sample(conn, {"flueF": 426})
+                watchdog.watchdog(path)
+                self.assertEqual(send.call_count, 3)
+
+    def test_delayed_message_includes_peak_and_retains_distinct_episodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "samples.db")
+            with connect(path) as conn:
+                initialize(conn)
+            with patch.object(watchdog.time, "time", return_value=1750000000) as clock, \
+                    patch.object(watchdog, "send_message", return_value=False) as send:
+                for index, val in enumerate((430, 700, 400, 400, 440)):
+                    clock.return_value = 1750000000 + 20 * index
+                    with connect(path) as conn:
+                        insert_sample(conn, {"flueF": val})
+                    watchdog.watchdog(path)
+                text = send.call_args.args[0]
+                self.assertIn("Flue High Temperature: 430 (observed", text)
+                self.assertIn("peak 700", text)
+                self.assertIn("Flue High Temperature: 440", text)
+                with connect(path) as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM threshold_pending").fetchone(), (2,))
+
+    def test_rejected_extreme_values_are_queued_immediately(self):
+        class FailedProbes:
+            extreme_readings = {"flueF": 852.8, "sttF": 1004.0}
+
+            def read(self):
+                return {"flueC": None, "sttC": None}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "samples.db"
+            with patch("rpiacqscript.create_reader", return_value=FailedProbes()), \
+                    patch.object(watchdog, "send_message", return_value=False) as send:
+                self.assertEqual(run(Config(path), once=True), 0)
+            self.assertIn("Possible over-temperature or probe fault: 852.8", send.call_args.args[0])
+            self.assertIn("Possible over-temperature or probe fault: 1004", send.call_args.args[0])
+            with connect(path) as conn:
+                self.assertEqual(conn.execute("SELECT flueF, sttF FROM stove_room").fetchone(), (None, None))
+                self.assertEqual(conn.execute("SELECT rule FROM threshold_pending ORDER BY rule").fetchall(),
+                                 [("flue_suspect",), ("stove_suspect",)])
 
     def test_skipped_dht_reads_do_not_increase_or_reset_failure_count(self):
         with patch.multiple(

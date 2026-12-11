@@ -305,6 +305,10 @@ def sample_status_message(snapshot: MetricSnapshot) -> str:
         return "Waiting for sensor readings."
     if not snapshot.fresh:
         return f"Sensor readings unavailable. Last sample {snapshot.last_sample}."
+    unavailable = [name for label, name in (("Flue (F)", "Flue"), ("STT (F)", "Stove-top"))
+                   if snapshot.rows[0][label] is None]
+    if unavailable:
+        return f"Collector is updating. {' and '.join(unavailable)} probe readings unavailable."
     return f"Last sample {int(snapshot.age_seconds)} seconds ago."
 
 
@@ -753,10 +757,16 @@ def readyz():
         snapshot = get_metric_snapshot(DB_PATH, ensure_schema=False)
     except sqlite3.Error:
         return {"status": "unavailable"}, 503
+    probe_status = {
+        "flue": "available" if snapshot.fresh and snapshot.rows[0]["Flue (F)"] is not None else "unavailable",
+        "stove_top": "available" if snapshot.fresh and snapshot.rows[0]["STT (F)"] is not None else "unavailable",
+    }
     return {
         "status": "fresh" if snapshot.fresh else "stale",
         "last_sample": snapshot.last_sample,
         "age_seconds": snapshot.age_seconds,
+        "probes": probe_status,
+        "probe_status": "healthy" if all(status == "available" for status in probe_status.values()) else "degraded",
     }, 200 if snapshot.fresh else 503
 
 
@@ -1282,7 +1292,8 @@ def refresh_metrics(_n, ui_flags):
                 r["Data-Type"] = label_map.get(r["Data-Type"], r["Data-Type"])
 
     message = sample_status_message(snapshot)
-    return rows, message if snapshot.fresh else html.Strong(message, style={"color": "tomato"})
+    probe_missing = any(snapshot.rows[0][label] is None for label in ("Flue (F)", "STT (F)"))
+    return rows, html.Strong(message, style={"color": "tomato"}) if probe_missing else message
 
 
 @app.callback(Output("interval-component", "interval"), Input("interval-component", "n_intervals"))
@@ -1337,6 +1348,7 @@ def last_telegram_sent(_n) -> html.Span:
 
     automatic = "never"
     test = "never"
+    pending_msg = "Pending stove alerts: none"
     try:
         with connect(DB_PATH) as conn:
             row = conn.execute(
@@ -1352,10 +1364,16 @@ def last_telegram_sent(_n) -> html.Span:
             last_test = conn.execute("SELECT sent_at FROM telegram_delivery WHERE category = 'test'").fetchone()
             if last_test:
                 test = format_time(last_test[0])
+            pending = conn.execute(
+                "SELECT COUNT(*), MIN(observed_at) FROM threshold_pending "
+                "WHERE rule GLOB 'flue_*' OR rule GLOB 'stove_*'"
+            ).fetchone()
+            if pending[0]:
+                pending_msg = f"Pending stove alerts: {pending[0]} (oldest {format_time(pending[1])})"
     except sqlite3.Error:
         return html.Span("Telegram delivery history unavailable")
     return html.Span([f"Last automatic Telegram: {automatic}", html.Br(),
-                      f"Last test Telegram: {test}"])
+                      f"Last test Telegram: {test}", html.Br(), pending_msg])
 
 
 def _shutdown(*_args):

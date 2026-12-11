@@ -171,19 +171,28 @@ startup timeout is 60 seconds. After startup, systemd restarts a collector that
 stops committing samples for 60 seconds or three configured sample intervals,
 whichever is longer. Update the collector service file to enable this behavior.
 
-The collector evaluates alerts after each committed sample. Each temperature,
-rate, and humidity rule has its own 150-second cooldown after a successful send.
-Telegram requests run in a separate thread so a slow request cannot delay sampling.
-SQLite saves one unsent observation per threshold rule in the same transaction
-as its sample, so both survive retries and collector restarts. A delayed message includes the time it was observed.
-The dashboard shows automatic and test deliveries separately, based on Telegram's
-API acknowledgment. If the database is unavailable during an outage, the
-health check can still send the outage message, though its delivery timestamp
-cannot be written until the database is available. Missing Telegram configuration
-is reported in the collector journal at startup.
+The collector saves threshold alerts in the same transaction as the sensor
+sample. Stove alerts use a dedicated delivery worker so room, humidity and
+sensor-health messages cannot occupy that worker. Delivery attempts have a
+10-second end-to-end deadline by default. Set
+`TELEGRAM_REQUEST_TIMEOUT_SECONDS` to change it. A failed send leaves the
+alert queued. If Telegram accepts a request just before a timeout or crash,
+a later retry can duplicate the message.
 
-Flue high temperature alerts start at 425°F. The dashboard marks the live
-flue temperature red at 450°F.
+Each threshold rule rearms after two consecutive valid readings on the clear
+side of the threshold. The 150-second cooldown applies to reminders during the
+same episode. A new episode can alert immediately. Delayed messages include the
+first observation time and the most extreme value collected before dispatch.
+Failed attempts retain the peak for the retry. An extreme rejected reading
+queues a distinct possible-over-temperature or probe-fault alert without
+displaying the suspect value as a valid reading.
+
+The dashboard shows whether the stove probes are available, the oldest pending
+stove alert, and Telegram acceptance times for automatic and test sends.
+`/_readyz` reports collector freshness and also exposes `probe_status` and
+`probes` for the flue and stove top. The HTTP status remains a collector-freshness
+check. Missing Telegram configuration is reported in the collector journal.
+Flue high-temperature alerts start at 425°F. The live tile turns red at 450°F.
 
 ### Collector outage notifications
 
@@ -206,10 +215,30 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ws-monitor-collector-health.timer
 ```
 
+### External heartbeat
+
+The local outage timer needs the Pi and its internet connection to send Telegram
+messages. To detect their loss, configure an external heartbeat monitor with a
+one-minute interval plus a grace period and its own notifications. Put its
+secret HTTPS check-in URL in `WSM_HEARTBEAT_URL` in the Pi's service environment
+file. Render and install the optional heartbeat units:
+
+```sh
+sudo install -m 0644 "$wsm_units"/ws-monitor-heartbeat.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ws-monitor-heartbeat.timer
+```
+
+The timer checks in only while the collector is writing fresh samples. The
+external service sends the missed-heartbeat notification. The app does not
+need an inbound public URL.
+
 ### Database upgrade
 
-Restart the collector and dashboard together after upgrading. On startup,
-the database migration retains the original rows and adds an indexed Unix
+Stop the collector and dashboard before upgrading and start both with the
+new code. Startup upgrades the alert queue to track separate episodes and
+retains pending alerts. Earlier collector releases use a different queue
+schema. The historical sample migration retains the original rows and adds an indexed Unix
 timestamp (`sampled_at`). Existing wall-clock timestamps are interpreted in
 the Pi's local time zone. Older readings recorded during the repeated hour at
 the end of daylight saving time may be an hour off because the original rows
